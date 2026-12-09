@@ -971,6 +971,120 @@ def t_entry() -> None:
               for ln in p.stdout.splitlines()), p.stdout[-200:])
 
 
+
+# ---------------------------------------------------------------- 错误口径
+def t_errors() -> None:
+    """所有失败都要给结构化 JSON + 可执行的下一步，不能抛堆栈。
+
+    技能是给 agent 用的：堆栈会让它去「自己想办法」，这次审核就是这么翻车的。
+    """
+    md = w("err.md", "## 节\n\n正文。\n")
+
+    # 1) 输入 outline 不存在
+    missing, rc = run("render", str(WORK / "nope.md"), "-o", str(WORK / "e.html"),
+                      "--target-pages", "1", expect_fail=True)
+    check("错误·render 输入不存在给 JSON", rc == 2 and missing.get("ok") is False
+          and "不存在" in missing.get("error", ""), str(missing))
+
+    # 2) 显式指定 weasy 但主链不可用（模拟无 GTK）
+    code = (
+        "import sys\n"
+        "sys.path.insert(0,'" + str(SCRIPTS) + "')\n"
+        "import render\n"
+        "render.weasy_available=lambda:(False,'ImportError: libpango not found')\n"
+        "sys.argv=['render.py',sys.argv[1],'-o',sys.argv[2],'--target-pages','1',"
+        "'--engine','weasy']\n"
+        "sys.exit(render.main())\n"
+    )
+    r = subprocess.run([PY, "-c", code, str(md), str(WORK / "e2.html")],
+                       capture_output=True, text=True)
+    check("错误·--engine weasy 不可用给 JSON + hint",
+          r.returncode == 3 and '"ok": false' in r.stdout and "hint" in r.stdout,
+          (r.stdout + r.stderr)[-300:])
+
+    # 3) verify 拿到不是 PDF 的文件
+    v, rc2 = run("verify", str(md), expect_fail=True)
+    check("错误·verify 非 PDF 报 verified:false",
+          rc2 == 2 and v.get("verified") is False and v.get("issues"), str(v))
+
+    # 4) topdf 输入不存在
+    t, rc3 = run("topdf", str(WORK / "nope.html"), "-o", str(WORK / "e.pdf"),
+                 expect_fail=True)
+    check("错误·topdf 输入不存在给 JSON",
+          rc3 == 2 and t.get("ok") is False and "不存在" in t.get("error", ""), str(t))
+
+
+# ---------------------------------------------------------------- 等宽块 / 字形
+def t_pre_and_glyphs() -> None:
+    """超宽等宽块不能被裁掉；降级链缺字形要报警。"""
+    bar = "x" * 120
+    p = w("pre_wide.md", "## 节\n\n```\n" + bar + "\n```\n")
+    d, _ = run("render", str(p), "-o", str(WORK / "pre_wide.html"),
+               "--pdf", str(WORK / "pre_wide.pdf"), "--target-pages", "1",
+               "--title", "T")
+    check("等宽块·超宽时缩字号并 warning",
+          any("字符宽的一行" in x for x in d.get("warnings", [])), str(d.get("warnings")))
+    # 缩排后必须真的落在纸内：右侧不得越过 11mm 单栏边距（199mm ≈ 564pt）
+    code = (
+        "import sys\n"
+        "sys.path.insert(0,'" + str(SCRIPTS) + "')\n"
+        "import pypdfium2 as p\n"
+        "im=p.PdfDocument(sys.argv[1])[0].render(scale=100/72).to_pil().convert('L')\n"
+        "bb=im.point(lambda v:255 if v<245 else 0).getbbox()\n"
+        "print('RIGHT_MM', round(bb[2]/100*25.4,1))\n"
+    )
+    r = subprocess.run([PY, "-c", code, str(WORK / "pre_wide.pdf")],
+                       capture_output=True, text=True)
+    right = float(r.stdout.split("RIGHT_MM")[1].split()[0]) if "RIGHT_MM" in r.stdout else 999
+    check("等宽块·缩排后不越界", right <= 202.0, f"最右 {right}mm")
+
+    # 字体「没内嵌」必须报 issue：这正是换台机器就乱码的形态
+    cid_code = (
+        "from reportlab.pdfbase import pdfmetrics\n"
+        "from reportlab.pdfbase.cidfonts import UnicodeCIDFont\n"
+        "from reportlab.pdfgen import canvas\n"
+        "pdfmetrics.registerFont(UnicodeCIDFont('STSong-Light'))\n"
+        "c=canvas.Canvas(sys.argv[1],pagesize=(595.28,841.89))\n"
+        "c.setFont('STSong-Light',12);c.drawString(40,760,'未内嵌');c.showPage();c.save()\n"
+    )
+    cid = WORK / "cid.pdf"
+    r0 = subprocess.run([PY, "-c", "import sys\n" + cid_code, str(cid)],
+                        capture_output=True, text=True)
+    if r0.returncode == 0 and cid.exists():
+        v2, rc4 = run("verify", str(cid), "--target-pages", "1", expect_fail=True)
+        check("verify·字体未内嵌报 issue",
+              rc4 == 1 and any("未内嵌" in x for x in v2.get("issues", [])),
+              json.dumps(v2, ensure_ascii=False)[:300])
+    else:
+        check("verify·字体未内嵌报 issue", False, (r0.stdout + r0.stderr)[-200:])
+
+    # 超长单元格：按比例分列宽会把别的列压成负宽度而崩（实测 6000 字说明格）
+    giant = w("giantcell.md", "## 节\n\n| 项 | 说明 |\n|---|---|\n| 甲 | "
+                              + "很长的单元格内容。" * 500 + " |\n")
+    d5, _ = run("render", str(giant), "-o", str(WORK / "giant.html"),
+                "--pdf", str(WORK / "giant.pdf"), "--target-pages", "1",
+                "--engine", "lite")
+    check("降级链·超长单元格不崩",
+          d5.get("ok") is True and (d5.get("pages") or 0) >= 1,
+          json.dumps(d5, ensure_ascii=False)[:300])
+
+    # 空 outline：必须说破「只有标题」，不能静默交一张白纸
+    empty = w("empty.md", "")
+    d3, _ = run("render", str(empty), "-o", str(WORK / "empty.html"),
+                "--target-pages", "1", "--engine", "lite")
+    check("render·空 outline 有 warning",
+          any("没有任何内容块" in x for x in d3.get("warnings", [])),
+          str(d3.get("warnings")))
+
+    # 降级链缺字形（emoji）要报出来，而不是静默画空白
+    p2 = w("glyph.md", "## 节\n\n- 表情 😀 与生僻字 𠮷 混排。\n")
+    d2, _ = run("render", str(p2), "-o", str(WORK / "glyph.html"),
+                "--pdf", str(WORK / "glyph.pdf"), "--target-pages", "1",
+                "--engine", "lite")
+    check("降级链·缺字形写入 warnings",
+          any("字形" in x for x in d2.get("warnings", [])), str(d2.get("warnings")))
+
+
 # ---------------------------------------------------------------- 降级链
 def t_lite() -> None:
     """降级链（reportlab）：宿主没 GTK / 没 gs 时仍然能出 A4 PDF。
@@ -1015,8 +1129,20 @@ def t_lite() -> None:
     check("降级链·verify 能跑通", v.get("verified") and v.get("ok"),
           json.dumps(v, ensure_ascii=False)[:300])
     fonts = pdf_fonts(pdf)
-    check("降级链·字体全部内嵌（无 Type1 泄漏）",
-          bool(fonts) and all(sub != "/Type1" for _, sub in fonts), str(fonts))
+    # 字体探测必须走 PY 子进程：regress 自己可能是没装 reportlab 的 python
+    probe = subprocess.run(
+        [PY, "-c", "import sys;sys.path.insert(0,'%s');import pdf_lite;"
+                   "print(pdf_lite.font()['embedded'])" % SCRIPTS],
+        capture_output=True, text=True)
+    has_tt = probe.stdout.strip().endswith("True")
+    if has_tt:
+        check("降级链·字体全部内嵌 TrueType（无 Type1/CID 泄漏）",
+              bool(fonts) and all(sub == "/TrueType" for _, sub in fonts), str(fonts))
+    else:
+        # 环境里没有可内嵌的 TrueType 中文字体：这条链会退回未内嵌的 CID，
+        # 此时必须**明确警告**，而不是假装一切正常（CI 的 fallback job 会装 wqy 字体）
+        check("降级链·无内嵌字体时必须警告 CID 回退",
+              any("CID" in x for x in d.get("warnings", [])), str(d.get("warnings")))
 
     # 转曲是「装了 gs 才做得到」的加保险：没有就如实报，不能默默当成已转曲
     v2, rc2 = run("verify", str(pdf), "--require-outlined", expect_fail=True)
@@ -1127,7 +1253,7 @@ def main() -> int:
         t_html_extract, t_pptx, t_pptx_images, t_docx, t_xlsx_header, t_pdf_annot,
         t_verify, t_columns, t_tiers, t_guards,
         t_fontconfig, t_cjk_font, t_tmpdirs, t_tier_pick, t_facts, t_cover,
-        t_entry, t_lite, t_verify_fallback,
+        t_entry, t_lite, t_verify_fallback, t_errors, t_pre_and_glyphs,
     ):
         try:
             fn()

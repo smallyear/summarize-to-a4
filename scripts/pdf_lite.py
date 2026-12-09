@@ -228,7 +228,10 @@ def _frame_width(columns: int) -> float:
     return (total - gap * (columns - 1)) / columns
 
 
-def _styles(tier, columns: int) -> dict:
+frame_width = _frame_width   # 公共别名：render 需要按栏宽做告警
+
+
+def _styles(tier, columns: int, pre_fs: float | None = None) -> dict:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT
     from reportlab.lib.styles import ParagraphStyle
@@ -268,7 +271,8 @@ def _styles(tier, columns: int) -> dict:
                    textColor=colors.HexColor("#8a3d14")),
         "foot": st("foot", round(fs * 0.84, 1), round(fs * 0.84 * 1.40, 1),
                    textColor=colors.HexColor("#808c99")),
-        "pre": st("pre", round(fs * 0.90, 1), round(fs * 0.90 * 1.15, 1)),
+        "pre": st("pre", pre_fs if pre_fs else round(fs * 0.90, 1),
+                  (pre_fs if pre_fs else round(fs * 0.90, 1)) * 1.15),
         "small": body_small,
         "pad_pt": pad,
     }
@@ -311,17 +315,35 @@ def _tstyle(cmds: list):
 
 
 def _col_widths(header: list[str], rows: list[list[str]], width: float, fs: float) -> list[float]:
-    """按内容算列宽：内容宽度的比例分配，但给每列留一个不挤成竖排的下限。"""
+    """按内容比例分列宽，但保证每列都放得下至少两个字。
+
+    只按比例分会踩一个硬坑：某列内容极长（比如 6000 字的说明格）时，别的列会被
+    压到 1pt 以下，reportlab 直接抛 `negative availWidth` —— 整份 PDF 出不来。
+    所以先给每列一个下限，再把剩下的宽度按内容比例分配。
+    """
     from reportlab.pdfbase.pdfmetrics import stringWidth
 
+    n = max(1, len(header))
+    pad = 8.0                                   # 左右各 4pt
+    content_total = max(width - pad * n, n * fs) # 每列至少一个字宽
     weights = []
-    for c in range(len(header)):
+    for c in range(n):
         cells = [header[c]] + [r[c] if c < len(r) else "" for r in rows]
         w = max((stringWidth(str(x), font()["base"], fs * 0.90) for x in cells), default=fs)
-        min_w = min(width / len(header) * 0.35, fs * 2.6)  # 短标签列别被压成逐字换行
-        weights.append(max(w, min_w))
-    total = sum(weights) or 1.0
-    return [width * w / total for w in weights]
+        weights.append(w)
+    min_w = min(content_total / n * 0.6, fs * 2.2)
+    floor_cols = {i for i, w in enumerate(weights) if w <= min_w}
+    fixed = {i: min_w for i in floor_cols}
+    free = [i for i in range(n) if i not in floor_cols]
+    remaining = content_total - min_w * len(fixed)
+    if not free or remaining <= 0:
+        return [content_total / n + pad] * n
+    wsum = sum(weights[i] for i in free) or 1.0
+    for i in free:
+        fixed[i] = max(min_w, remaining * weights[i] / wsum)
+    # 兜底再归一到可用宽度：避免浮点误差把某一列顶出纸外
+    total = sum(fixed[i] for i in range(n))
+    return [fixed[i] * content_total / total + pad for i in range(n)]
 
 
 def _table(block: dict, st: dict, width: float):
@@ -337,6 +359,8 @@ def _table(block: dict, st: dict, width: float):
         data,
         colWidths=_col_widths(header, [r for r, _ in rows], width, fs),
         repeatRows=1,
+        # 单个单元格内容比一页还高时，允许把这一行拆到下一页，而不是抛 LayoutError
+        splitInRow=1,
     )
     cmd = [
         ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#d4dbe4")),
@@ -471,9 +495,10 @@ def build(blocks: list[dict], out, title: str, subtitle: str, footer: str,
     """把块排成 PDF，返回实际页数。out 可以是路径或 BytesIO。"""
     from reportlab.platypus import KeepTogether, Paragraph, Spacer
 
-    st = _styles(tier, columns)
-    f = font()
     width = _frame_width(columns)
+    pre_fs, _ = pre_font_size(blocks, width, round(tier[0] * 0.90, 1))
+    st = _styles(tier, columns, pre_fs=pre_fs)
+    f = font()
     frame_h = R.A4_H_PT - _margins(columns)[0] - _margins(columns)[2]
 
     head = [Paragraph(rt(title, f["base"]), st["h1"])]
@@ -518,6 +543,94 @@ def build(blocks: list[dict], out, title: str, subtitle: str, footer: str,
         return doc.page
 
 
+PRE_MIN_PT = 5.5
+
+
+def pre_font_size(blocks: list[dict], width_pt: float, base_pt: float) -> tuple[float, int]:
+    """等宽块放得下最宽一行所需的字号，返回 (字号, 最宽行字符数)。
+
+    降级链里 Platypus 不会把超宽行折行，它只会**画到框外**（压到页边或邻栏），
+    所以必须自己把字号缩到放得下——宁可小，也不能让内容跑到纸外面。
+    """
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    name = font()["base"]
+    widest, widest_line = 0.0, ""
+    for b in blocks:
+        if b["t"] != "pre":
+            continue
+        for line in b["text"].splitlines():
+            w = stringWidth(line, name, base_pt)
+            if w > widest:
+                widest, widest_line = w, line
+    if not widest or widest <= width_pt - 8:
+        return base_pt, len(widest_line)
+    need = max(PRE_MIN_PT, base_pt * (width_pt - 8) / widest)
+    return round(need, 2), len(widest_line)
+
+
+def missing_glyphs(blocks: list[dict], extra: tuple[str, ...] = ()) -> list[str]:
+    """字体里没有的字形（emoji、生僻字）：reportlab 不做字体回退，会静默画空白。
+
+    weasyprint 链有 fontconfig 兜底，这条只对降级链成立，所以由 render 在
+    lite 分支里报警——宁可说「这几个字不会显示」，也不能交一份缺字的打印稿。
+    """
+    f = font()
+    if not f["embedded"]:
+        return []
+    from reportlab.pdfbase import pdfmetrics
+
+    try:
+        cmap = pdfmetrics.getFont(f["base"]).face.charToGlyph
+    except Exception:  # noqa: BLE001
+        return []
+    chars: set[str] = set()
+
+    def feed(t: str) -> None:
+        chars.update(t)
+
+    for b in blocks:
+        feed(b.get("text", ""))
+        for it in b.get("items", []):
+            feed(it)
+        for h in b.get("header", []):
+            feed(str(h))
+        for cells, _cls in b.get("rows", []):
+            for c in cells:
+                feed(str(c))
+    for t in extra:
+        feed(t)
+    return sorted({c for c in chars if c.strip() and ord(c) not in cmap})
+
+
+def layout_warnings(blocks: list[dict], width_pt: float, tier, texts: tuple[str, ...]) -> list[str]:
+    """降级链独有的版面风险：等宽块被缩排、字体缺字形。"""
+    fs, _lh, _pad = tier
+    base = round(fs * 0.90, 1)
+    need_size, widest = pre_font_size(blocks, width_pt, base)
+    warn = []
+    if widest and need_size < base - 0.05:
+        if need_size <= PRE_MIN_PT + 0.05:
+            warn.append(
+                f"等宽块有 {widest} 字符宽的一行，缩到 {PRE_MIN_PT}pt 仍放不下，"
+                "会压到页边或邻栏；请手工折行到 30 字符内"
+            )
+        else:
+            warn.append(
+                f"等宽块有 {widest} 字符宽的一行，代码块字号已缩到 {need_size}pt "
+                "才放得下；想要正常字号就手工折行到 30 字符内"
+            )
+    glyphs = missing_glyphs(blocks, texts)
+    if glyphs:
+        sample = "".join(glyphs[:6])
+        warn.append(
+            f"降级链字体缺 {len(glyphs)} 个字形（{sample}…），这些字符会显示为空白："
+            "换含这些字形的 TrueType 字体（A4_CJK_FONT=/path/font.ttc:0），"
+            "或改用主链 weasyprint"
+        )
+    return warn
+
+
 # ---------------------------------------------------------------- 选档 / 出片
 def _item_lens(blocks: list[dict]) -> list[int]:
     """条目字符数，用于「双栏折行浪费」的比较（与主链 block_stats 同口径）。"""
@@ -557,16 +670,3 @@ def tier_of(font_pt: float):
     return next(t for t in R.TIERS if t[0] == font_pt)
 
 
-def overflow_lines(blocks: list[dict], width: float, fs: float) -> list[str]:
-    """等宽块里超宽的行（降级链不会把它们折断，会直接溢出纸面）。"""
-    from reportlab.pdfbase.pdfmetrics import stringWidth
-
-    out = []
-    for b in blocks:
-        if b["t"] != "pre":
-            continue
-        for line in b["text"].splitlines():
-            if stringWidth(line, font()["base"], fs * 0.90) > width:
-                out.append(line.strip()[:24])
-                break
-    return out

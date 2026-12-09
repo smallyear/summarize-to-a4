@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import subprocess
 import sys
@@ -20,25 +21,41 @@ TOL = 2.0
 
 
 def fill_ratio(image) -> float:
-    """末页内容占页面高度的比例（粗估，用于发现'只溢出几行'）。"""
-    gray = image.convert("L")
-    w, h = gray.size
-    px = gray.load()
-    step = max(1, w // 400)
-    top, bottom = None, None
-    for y in range(h):
-        row_has_ink = False
-        for x in range(0, w, step):
-            if px[x, y] < 245:
-                row_has_ink = True
-                break
-        if row_has_ink:
-            if top is None:
-                top = y
-            bottom = y
-    if top is None:
+    """末页内容占页面高度的比例（粗估，用于发现'只溢出几行'）。
+
+    用 point()+getbbox() 而不是 Python 逐像素扫描：同口径下 7ms → 1ms，
+    页数多的时候这条是 verify 里最频繁的一段。
+    """
+    h = image.size[1]
+    ink = image.convert("L").point(lambda v: 255 if v < 245 else 0)
+    bbox = ink.getbbox()
+    if not bbox:
         return 0.0
-    return round((bottom - top) / h, 3)
+    return round((bbox[3] - bbox[1]) / h, 3)
+
+
+def _font_embedded(fo) -> bool:
+    """这个字体对象是不是「自带字形数据」（内嵌）。
+
+    转曲之外只有两种可能：内嵌子集（能打印）与**不内嵌**（依赖阅读器/打印机
+    自带字体，正是「换台机器就乱码」的来源）。只看 /Font 数量分不出这两者。
+    """
+    try:
+        desc = []
+        fd = fo.get("/FontDescriptor")
+        if fd:
+            desc.append(fd)
+        for d in fo.get("/DescendantFonts") or []:
+            df = d.get_object()
+            if df.get("/FontDescriptor"):
+                desc.append(df["/FontDescriptor"])
+        for d in desc:
+            d = d.get_object()
+            if any(k in d for k in ("/FontFile", "/FontFile2", "/FontFile3")):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def render_pages(pdf: Path, out_dir: Path, npages: int, only_last: bool = False) -> tuple[list[Path], str]:
@@ -83,6 +100,8 @@ def render_pages(pdf: Path, out_dir: Path, npages: int, only_last: bool = False)
 
 
 def main() -> int:
+    # pypdf 遇到坏文件时会自己 warning 到 stderr，噪音会盖住我们的 JSON 结论
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
     ap = argparse.ArgumentParser(description="打印版 PDF 自检")
     ap.add_argument("pdf")
     ap.add_argument("--target-pages", type=int, default=None)
@@ -112,8 +131,21 @@ def main() -> int:
         }, ensure_ascii=False))
         return 3
 
-    reader = PdfReader(str(path))
-    n = len(reader.pages)
+    try:
+        reader = PdfReader(str(path))
+        n = len(reader.pages)
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({
+            "ok": False, "verified": False,
+            "issues": [f"打不开这个 PDF（{type(exc).__name__}: {str(exc)[:120]}）"],
+            "notes": ["verify 只接受 PDF；HTML 中间态请先经过 render --pdf / topdf"],
+        }, ensure_ascii=False))
+        return 2
     # --target-pages 是「上限」不是「配额」：少于目标页数是正常的（内容本来就少），
     # 只有超出上限才是问题。把 n != target 当错误会诱导去砍不该砍的内容或注水凑页。
     if args.target_pages and n > args.target_pages:
@@ -121,32 +153,48 @@ def main() -> int:
     elif args.target_pages and n < args.target_pages:
         notes.append(f"页数 {n} 少于目标上限 {args.target_pages}（内容本身放得下，属正常）")
 
-    fonts = set()
+    fonts: dict[str, object] = {}
     sizes = []
-    for pg in reader.pages:
-        mb = pg.mediabox
-        sizes.append((round(float(mb.width), 2), round(float(mb.height), 2)))
-        f = pg.get("/Resources", {}).get("/Font")
-        if f:
-            fonts.update(str(k) for k in f.keys())
+    try:
+        for pg in reader.pages:
+            mb = pg.mediabox
+            sizes.append((round(float(mb.width), 2), round(float(mb.height), 2)))
+            f = pg.get("/Resources", {}).get("/Font")
+            if f:
+                for k, v in f.items():
+                    fonts.setdefault(str(k), v.get_object())
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({
+            "ok": False, "verified": False,
+            "issues": [f"PDF 页面结构读不下去（{type(exc).__name__}: {str(exc)[:120]}）"],
+            "notes": [],
+        }, ensure_ascii=False))
+        return 2
 
     for w, h in sizes:
         if abs(w - A4[0]) > TOL or abs(h - A4[1]) > TOL:
             issues.append(f"页面尺寸 {w}×{h}pt 不是 A4")
             break
 
-    # 字体残留分两种，处置完全不同：
-    # - 转曲失败但字体是内嵌子集 → 能打印，只是不保证绝对不乱码：note；
-    # - 显式要求转曲（--require-outlined）→ 才算 issue。
-    if fonts and args.require_outlined:
+    # 字体分三种，处置完全不同：
+    # - 0 个字体对象 → 已转曲，最稳；
+    # - 内嵌子集 → 能打印，只是不保证绝对不乱码：note；
+    # - **未内嵌**（含 base14 / CID）→ 换台机器就可能乱码：真 issue。
+    unembedded = sorted(k for k, fo in fonts.items() if not _font_embedded(fo))
+    if not fonts:
+        notes.append("已转曲：页内 0 个字体对象")
+    elif unembedded:
+        issues.append(
+            f"{len(unembedded)} 个字体未内嵌（{', '.join(unembedded[:3])}），"
+            "换阅读器/打印机可能乱码；装 ghostscript 后重跑或换含该字形的 TrueType 字体"
+        )
+    elif args.require_outlined:
         issues.append(f"PDF 仍含 {len(fonts)} 个字体对象（未转曲）")
-    elif fonts:
+    else:
         notes.append(
-            f"未转曲：含 {len(fonts)} 个内嵌字体对象。字体已内嵌子集，打印通常正常；"
+            f"未转曲：含 {len(fonts)} 个内嵌字体子集，打印通常正常；"
             "装 ghostscript 后重跑可得 0 字体对象版"
         )
-    else:
-        notes.append("已转曲：页内 0 个字体对象")
 
     last_fill = None
     thumb_engine = ""

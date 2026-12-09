@@ -24,6 +24,7 @@
 | 中文字体嵌进 PDF，换台打印机就乱码 | 字体一律**内嵌子集**；装了 ghostscript 再做**文字转曲**，页内 0 个字体对象，不依赖任何字体 |
 | 环境缺系统库，渲染直接起不来 | 出片有**两条链**：weasyprint（最细）与 reportlab（纯 Python）。前者 import 失败时自动切后者，不需要自己写脚本 |
 | 出片链路一断就得重写工具 | `a4 render --pdf` 一步出片；`verify` 自带渲染器三级兜底（pypdfium2 → gs → pdftoppm） |
+| PDF 看起来正常，其实字体没嵌进去 | `verify` 逐字体检查 `/FontFile*`：**未内嵌**（base14 / CID）直接报 issue，内嵌子集只给 note |
 | 内容多少不知道排几页，手工试错 | 按源规模定目标页数，**10 档字号自动降级**（12.6 → 7.7pt）去凑 |
 | 压得狠了就丢关键信息 | A/B/C 三档分级：结论文本必留，并列项合并，过程描述删除 |
 | 改一版摘要要重跑整套解析 | 中间态（原文 / 摘要 Markdown / HTML）全部落盘 |
@@ -58,7 +59,7 @@ Pi / Claude Code / 其他实现了 Agent Skills 规范的宿主都能读。
 | 自检 | `pypdf`（必需）、`pypdfium2` + `Pillow`（缩略图，可选） | 仍能查页数与字体；缩略图退化到 `gs`/`pdftoppm` |
 | 解析各格式 | `python-pptx`、`python-docx`、`openpyxl`、`beautifulsoup4`、`requests` | 对应格式抽不出来 |
 | 文字转曲 | `ghostscript`（`gs`）—— **可选** | 交付内嵌字体子集版，打印通常正常 |
-| 中文字体 | **必装**，如 `Noto Sans CJK`。降级链只认 TrueType 轮廓，可用 `A4_CJK_FONT` 指定 | 中文静默变豆腐块，`verify` 查不出来；`render` 会报警告 |
+| 中文字体 | **必装**，如 `Noto Sans CJK`。降级链只认 TrueType 轮廓，可用 `A4_CJK_FONT` 指定 | 主链：中文静默变豆腐块，`verify` 查不出来；降级链：退回未内嵌 CID，`verify` 报 issue。`render` 都会报警告 |
 | 可选 | `slidep`（PPTX 结构化抽取，缺失时回退 `python-pptx`） | 只影响细节完整度 |
 
 ```bash
@@ -201,7 +202,7 @@ $A4 verify work/report.pdf --target-pages 2 --thumb work/thumb.png
 
 分栏时还会自动做三件事：页边距收窄到 `7mm`（栏宽 270.7pt，每行约 30 字）、
 **字号给「一条占一行」让位**（否则双栏只是把空白从行末挪到第二行）、
-对宽表/超宽等宽块给出警告。
+对宽表给出警告；超宽等宽块会自动缩字号塞进栏宽，并说明缩到了多少。
 
 判级标签 `[[C]] [[ND]] [[E]] [[NA]]` 会渲染成四色标签，表格里出现任一标签就**整行着色**，
 扫读时看颜色就能定位问题行，不用逐字读。

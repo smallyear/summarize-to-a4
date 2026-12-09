@@ -41,7 +41,7 @@ def finalize(raw: Path, out: Path, no_outline: bool = False) -> dict:
     outlined = False
     if no_outline:
         shutil.copyfile(raw, out)
-        warnings.append("已跳过文字转曲；字体是内嵌子集，一般能打印，但不保证绝对不乱码")
+        warnings.append("已跳过文字转曲；字体由渲染链处理（通常为内嵌子集），一般能打印，但不保证绝对不乱码")
     elif shutil.which("gs"):
         try:
             outline(raw, out)
@@ -98,6 +98,12 @@ def main() -> int:
     a4env.prepare()
     src = Path(args.src)
     out = Path(args.out)
+    if not src.is_file():
+        print(json.dumps({
+            "ok": False, "error": f"输入不存在：{src}",
+            "hint": "a4 render --pdf 一步就能出 PDF；topdf 只用于单独重做转曲",
+        }, ensure_ascii=False))
+        return 2
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if src.suffix.lower() == ".pdf":

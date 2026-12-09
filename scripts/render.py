@@ -80,9 +80,13 @@ code {{ font-family: "SF Mono", Menlo, monospace; font-size: {small}pt;
 hr {{ border: none; border-top: .5pt solid #dde3ea; margin: 6px 0; }}
 .foot {{ margin-top: 8px; font-size: {tiny}pt; color: #808c99;
          border-top: .5pt solid #dde3ea; padding-top: 4px; }}
-pre {{ font-family: "SF Mono", Menlo, monospace; font-size: {small}pt;
+/* 等宽块：字号由 pre_font_size() 按最宽一行算出来，宁可小一点也不能裁字。
+   overflow 必须是 visible：hidden 会把超宽的行**静默切掉**（实测 120 字符的
+   决策树直接丢失到纸外/栏外），那比溢出更糟——用户拿到的是一份缺内容却没
+   任何警告的打印稿。 */
+pre {{ font-family: "SF Mono", Menlo, monospace; font-size: {pre}pt;
        line-height: 1.15; background: #f4f6f9; border-left: 2px solid #c9d4e0;
-       padding: 3px 7px; margin: 3px 0 4px; white-space: pre; overflow: hidden; }}
+       padding: 3px 7px; margin: 3px 0 4px; white-space: pre; overflow: visible; }}
 /* 语义着色行：表格整行按判级上色（速查表靠颜色扫读） */
 tr.row-c  td {{ background: #cfe8d4; }}
 tr.row-nd td {{ background: #f6d8d8; }}
@@ -411,6 +415,7 @@ def _fragment_height(frag: str, width_pt: float, tier) -> float:
         font=FONT_STACK, fs=fs, lh=lh, pad=pad, margin="0",
         h1=round(fs * 1.66, 1), h2=round(fs * 1.13, 1), h3=round(fs * 1.04, 1),
         small=round(fs * 0.90, 1), tiny=round(fs * 0.84, 1),
+        pre=pre_font_size(pre_widest(frag), width_pt, round(fs * 0.90, 1)),
     )
     page = f"@page {{ size: {width_pt}pt 4000pt; margin: 0 }}"
     html = (f'<html><head><meta charset="utf-8"><style>{page}{css}</style></head>'
@@ -473,9 +478,9 @@ def pack_sections(body_html: str, tier, columns: int, col_h_pt: float) -> tuple:
         if cols is None:
             # 从后往前找最长前缀能装下
             for end in range(len(rest), 0, -1):
-                c, ch = best_split(rest[:end], rest_h[:end])
+                c, _ = best_split(rest[:end], rest_h[:end])
                 if c is not None:
-                    cols, col_hs = c, ch
+                    cols = c
                     break
             if cols is None:
                 return None, False
@@ -607,15 +612,60 @@ def body_width_pt(columns: int) -> float:
     return (total - gap * (columns - 1)) / columns
 
 
+MONO_RATIO = 0.60   # 等宽字体里一个西文字符宽 ≈ 0.6em（CJK 按 2 个算）
+PRE_MIN_PT = 5.5    # 代码块字号下限：再小就不是给人看的了
+
+
+def mono_width(line: str) -> int:
+    """这一行在等宽字体里占几个西文字符宽（CJK 全角算 2）。"""
+    import unicodedata
+
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line)
+
+
+def pre_widest(body_html: str) -> int:
+    """正文里最宽的等宽块行有多宽（按等宽字符数）。"""
+    widest = 0
+    for pre in re.findall(r"<pre>(.*?)</pre>", body_html, re.S):
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "", pre))
+        for line in text.splitlines():
+            widest = max(widest, mono_width(line))
+    return widest
+
+
+def pre_font_size(widest: int, width_pt: float, base_pt: float) -> float:
+    """放得下 widest 个等宽字符的最大字号（不超过 base_pt，不低于 PRE_MIN_PT）。"""
+    if widest <= 0:
+        return base_pt
+    need = (width_pt - 14) / (widest * MONO_RATIO)   # 14pt ≈ 左右 padding
+    return round(max(PRE_MIN_PT, min(base_pt, need)), 1)
+
+
+def pre_overflow_warning(widest: int, width_pt: float, base_pt: float) -> str | None:
+    """等宽块被缩过字号、或缩到下限仍放不下时，给一条能落地的警告。"""
+    if widest <= 0:
+        return None
+    need = (width_pt - 14) / (widest * MONO_RATIO)
+    if need >= base_pt:
+        return None
+    if need < PRE_MIN_PT:
+        return (f"等宽块有 {widest} 字符宽的一行，缩到 {PRE_MIN_PT}pt 仍放不下，"
+                "会压到页边或邻栏；请手工折行到 30 字符内")
+    return (f"等宽块有 {widest} 字符宽的一行，代码块字号已缩到 "
+            f"{pre_font_size(widest, width_pt, base_pt)}pt 才放得下；"
+            "想要正常字号就手工折行到 30 字符内")
+
+
 def build_page(body: str, title: str, subtitle: str, footer: str, tier,
                columns: int = 1, span_headings: bool = False,
                prepacked: bool = False) -> str:
     fs, lh, pad = tier
     margin = COLUMN_MARGIN if columns > 1 else SINGLE_MARGIN
+    pre = pre_font_size(pre_widest(body), body_width_pt(columns), round(fs * 0.90, 1))
     css = CSS.format(
         font=FONT_STACK, fs=fs, lh=lh, pad=pad, margin=margin,
         h1=round(fs * 1.66, 1), h2=round(fs * 1.13, 1), h3=round(fs * 1.04, 1),
-        small=round(fs * 0.90, 1), tiny=round(fs * 0.84, 1),
+        small=round(fs * 0.90, 1), tiny=round(fs * 0.84, 1), pre=pre,
     )
     if columns > 1:
         css += COLS_CSS.format(n=columns, gap=COLUMN_GAP_MM)
@@ -726,6 +776,14 @@ def main() -> int:
         args.pdf = args.out
         args.out = str(Path(args.out).with_suffix(".html"))
         warn.append(f"-o 写的是 .pdf，已按「输出 PDF」处理；HTML 中间态落在 {args.out}")
+    # -o 与 --pdf 指向同一个文件：HTML 会被 PDF 覆盖，等于把中间态吞掉
+    if args.pdf and Path(args.pdf).expanduser().resolve() == Path(args.out).expanduser().resolve():
+        print(json.dumps({
+            "ok": False,
+            "error": "--pdf 与 -o 指向同一个文件，HTML 中间态会被覆盖",
+            "hint": "让它们各自一个路径；或者只传 -o out.pdf（会自动拆成 out.html + out.pdf）",
+        }, ensure_ascii=False))
+        return 2
     # 引擎选择是**本 skill 自己的事**，不能推给调用方：宿主机器常常根本没有
     # pango/cairo（干净的容器、受限沙箱），weasyprint 连 import 都起不来。
     # 这里自动降级，并把原因写进 warnings，不让 agent 去自建渲染脚本。
@@ -738,6 +796,17 @@ def main() -> int:
                 f"weasyprint 不可用（{why}），已自动切 reportlab 降级链出片；"
                 "版式略逊于主链，但内容与字号规则一致"
             )
+    elif engine == "weasy":
+        ok, why = weasy_available()
+        if not ok:
+            # 显式指定了主链却不可用：说清楚 + 给出下一步，不要抛 ImportError 堆栈
+            print(json.dumps({
+                "ok": False,
+                "error": f"指定了 --engine weasy，但 weasyprint 不可用（{why}）",
+                "hint": "去掉 --engine 让它自动降级到 reportlab 链，"
+                        "或先装 pango/cairo 运行库",
+            }, ensure_ascii=False))
+            return 3
     # 缺中文字体时渲染会静默变成豆腐块，verify 也查不出来（转曲后只剩路径）。
     # 在渲染阶段就挑明，否则会交出一份满纸方块却"全部检查通过"的 PDF。
     if engine == "weasy" and a4env.missing_cjk_font():
@@ -745,13 +814,32 @@ def main() -> int:
             "系统缺少中文字体（fc-list :lang=zh 为空），PDF 里的中文会显示成豆腐块；"
             "Linux 请装 fonts-noto-cjk"
         )
-    md = Path(args.md).read_text(encoding="utf-8")
+    md_path = Path(args.md)
+    if not md_path.is_file():
+        print(json.dumps({
+            "ok": False,
+            "error": f"outline 不存在或不是文件：{md_path}",
+            "hint": "先写摘要到 <工作目录>/<name>.outline.md，再渲染它",
+        }, ensure_ascii=False))
+        return 2
+    try:
+        md = md_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        print(json.dumps({
+            "ok": False,
+            "error": f"outline 不是 UTF-8（{exc}）",
+            "hint": "重存为 UTF-8 再试；GBK 请先转码",
+        }, ensure_ascii=False))
+        return 2
     blocks, doc_title = md_blocks(md, given_title=args.title)
     body = "\n".join(block_html(b) for b in blocks)
     title = args.title or doc_title or "摘要"
     # 标题没被正文提供也没被指定时提示，避免交出「摘要 / 摘要」这种空壳标题
     if not (args.title or doc_title):
         warn.append("outline 里没有 `#` 且未传 --title，标题回落为「摘要」")
+    # 空 outline 会产出一张只有标题的纸——这是假交付，必须说破
+    if not blocks:
+        warn.append("outline 里没有任何内容块（空文件？），这份 PDF 只有标题")
 
     if engine == "lite":
         return _run_lite(args, blocks, body, title, warn)
@@ -785,13 +873,18 @@ def _run_lite(args, blocks: list[dict], body: str, title: str, warn: list[str]) 
             plan = plan_for(1)
             warn.append(f"自动分栏：{blocked}，按单栏排版")
         else:
-            one, two = plan_for(1), plan_for(2)
-            pick = choose_columns(
-                {"pages": one["pages"], "font_pt": one["font_pt"]},
-                {"pages": two["pages"], "font_pt": two["font_pt"]},
-                args.target_pages,
-            )
-            plan = two if pick == 2 else one
+            one = plan_for(1)
+            if one["pages"] <= 1 and one["font_pt"] == TIERS[0][0]:
+                # 最大字号已经 1 页：双栏不可能更省页，也不可能更大字号。
+                plan = one
+            else:
+                two = plan_for(2)
+                pick = choose_columns(
+                    {"pages": one["pages"], "font_pt": one["font_pt"]},
+                    {"pages": two["pages"], "font_pt": two["font_pt"]},
+                    args.target_pages,
+                )
+                plan = two if pick == 2 else one
             if plan["columns"] > 1:
                 warn += column_warnings(body, plan["columns"], auto=True)
     else:
@@ -800,7 +893,10 @@ def _run_lite(args, blocks: list[dict], body: str, title: str, warn: list[str]) 
             warn += column_warnings(body, args.columns)
 
     columns, tier = plan["columns"], pdf_lite.tier_of(plan["font_pt"])
-    warn += pdf_lite.overflow_lines(blocks, body_width_pt(columns), tier[0])
+    warn += pdf_lite.layout_warnings(
+        blocks, pdf_lite.frame_width(columns), tier,
+        (title, args.subtitle, args.footer),
+    )
     if tier[0] >= 10.0 and columns > 1:
         warn.append(
             f"分栏下正文用了 {tier[0]:.1f}pt，每行只放得下 "
@@ -912,10 +1008,18 @@ def _run_weasy(args, blocks: list[dict], body: str, title: str, warn: list[str])
             # 双栏一律带上语义分栏（pack）再比：不带 pack 的双栏经常白花一页，
             # 比出来的不是双栏的真实形态。实测 43 页标注规范：双栏 2 页 /
             # 双栏+pack 1 页，单栏 2 页——不带 pack 就永远选不到双栏。
-            one, two = solve(1), solve(2, pack=True)
-            one_c = {"pages": one["pages"], "font_pt": one["tier"][0]}
-            two_c = {"pages": two["pages"], "font_pt": two["tier"][0]}
-            plan = two if choose_columns(one_c, two_c, args.target_pages) == 2 else one
+            one = solve(1)
+            if one["pages"] <= 1 and one["tier"][0] == TIERS[0][0]:
+                # 最大字号已经排进 1 页：双栏既不可能更省页（页数 ≥ 1），
+                # 也不可能更大字号（已到顶）。直接收工，省掉 10 次试排。
+                plan = one
+            else:
+                two = solve(2, pack=True)
+                plan = two if choose_columns(
+                    {"pages": one["pages"], "font_pt": one["tier"][0]},
+                    {"pages": two["pages"], "font_pt": two["tier"][0]},
+                    args.target_pages,
+                ) == 2 else one
             if plan["columns"] > 1:
                 warn += column_warnings(body, plan["columns"], auto=True)
     else:
@@ -925,6 +1029,10 @@ def _run_weasy(args, blocks: list[dict], body: str, title: str, warn: list[str])
 
     columns, chosen = plan["columns"], plan["tier"]
     pages, body, packed_note = plan["pages"], plan["body"], plan["packed"]
+    pre_warn = pre_overflow_warning(
+        pre_widest(body), body_width_pt(columns), round(chosen[0] * 0.90, 1))
+    if pre_warn:
+        warn.append(pre_warn)
     # span 必须沿用 solve() 内部实际使用的那一个：重算会与测量条件不一致，
     # 出现「render 说 1 页、实际 PDF 2 页」这种静默错误。
     span = plan["span"]

@@ -57,7 +57,7 @@ license_, compat = get("license"), get("compatibility")
 
 front = f"""---
 name: {name}
-version: "1.3.0"
+version: "1.3.1"
 display_name: "一纸通览"
 display_name_en: "Summarize to A4"
 description: {desc}
