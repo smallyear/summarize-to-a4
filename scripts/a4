@@ -8,10 +8,10 @@
 #   a4 extract <输入> -o <out.md>
 #   a4 facts   <source.md> -o <facts.md>    抽原子事实供查前后矛盾
 #   a4 cover   <source.md> <outline.md>     比对摘要有没有漏掉原文的事实
-#   a4 render  <outline.md> -o <out.html> --target-pages N [--title ...]
-#   a4 topdf   <out.html> -o <out.pdf>
+#   a4 render  <outline.md> -o <out.html> --target-pages N [--title ...] [--pdf out.pdf]
+#   a4 topdf   <out.html|out.pdf> -o <out.pdf>   重做文字转曲（可选，不是必需步骤）
 #   a4 verify  <out.pdf> [--target-pages N] [--thumb <thumb.png>]
-#   a4 env                 # 打印环境自检结果
+#   a4 env                 # 打印环境自检结果（两条出片链 + 解析 + gs）
 set -euo pipefail
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -53,24 +53,67 @@ try:
     a4env.prepare()
 except Exception as exc:
     print("a4env:", exc)
-ok = True
+
+# 出片引擎：有一条能用就不算失败（主链质量更好，降级链不依赖任何系统库）
+engine_ok = False
 try:
-    import weasyprint, pypdfium2, pypdf, PIL
-    print("render ok", weasyprint.__version__)
+    import weasyprint
+    print("engine weasy: ok", weasyprint.__version__)
+    engine_ok = True
 except Exception as exc:
-    ok = False
-    print("render FAIL:", exc)
+    print("engine weasy: 不可用（", type(exc).__name__, str(exc)[:100], "）")
+    print("            ↳ 不影响出片：render 会自动切 reportlab 降级链")
+try:
+    import reportlab
+    print("engine lite : ok reportlab", reportlab.Version)
+    engine_ok = True
+    import pdf_lite
+    f = pdf_lite.font()
+    if f["embedded"]:
+        print("            中文字体:", f["path"], "（内嵌 TrueType 子集）")
+    else:
+        print("            中文字体: 无（退回未嵌入 CID，打印可能乱码）")
+    for w in f["warnings"]:
+        print("            !", w)
+except Exception as exc:
+    print("engine lite : 不可用（", type(exc).__name__, str(exc)[:100], "）")
+
+if not engine_ok:
+    print("            !! 两条出片链都不可用：装 weasyprint 或 reportlab 任一即可")
+
+verify_ok = True
+try:
+    import pypdf, PIL
+    print("verify      : ok（pypdf + Pillow）")
+except Exception as exc:
+    verify_ok = False
+    print("verify      : 部分缺失（", exc, "）——页数/纸张仍可查，缩略图会退化")
+
+parse_ok = True
 try:
     import docx, openpyxl, bs4, requests, pptx
-    print("parse ok")
+    print("parse       : ok")
 except Exception as exc:
-    ok = False
-    print("parse FAIL:", exc)
+    parse_ok = False
+    print("parse       : 缺失（", exc, "）——对应格式抽不出来，其它格式不受影响")
+
 import shutil
-print("gs:", shutil.which("gs") or "缺失（无法转曲，打印可能乱码）")
-print("slidep:", shutil.which("slidep") or "缺失（pptx 走 python-pptx 回退）")
-print("python:", sys.executable, sys.version.split()[0])
-sys.exit(0 if ok else 1)
+print("gs          :", shutil.which("gs") or "缺失（不转曲；输出内嵌字体版，打印通常正常）")
+print("slidep      :", shutil.which("slidep") or "缺失（pptx 走 python-pptx 回退）")
+
+# 退出码只表达「能不能干活」，不表达「完整不完整」：
+#   ready    = 出片 + 自检 + 全部解析格式都齐
+#   degraded = 能出片，但有可选依赖缺失（例如只剩降级链、缺某个格式的解析包）
+#   blocked  = 两条出片链都不可用，必须先装东西
+status = "blocked" if not engine_ok else ("ready" if verify_ok and parse_ok else "degraded")
+hint = {
+    "blocked": "装 weasyprint（需 pango/cairo）或 reportlab（纯 Python）任一即可",
+    "degraded": "可以出片；缺的是可选能力，按上面各行提示补",
+    "ready": "全部就绪",
+}[status]
+print("python      :", sys.executable, sys.version.split()[0])
+print("status      :", status, "—", hint)
+sys.exit(0 if status != "blocked" else 1)
 EOF
     ;;
   *)
@@ -80,12 +123,12 @@ summarize-to-a4 入口
   a4 extract <输入> -o <out.md>                  解析任意格式为 Markdown
   a4 facts   <source.md> -o <facts.md>           抽数字/日期/口径/结论供核对
   a4 cover   <source.md> <outline.md>            比对摘要漏了什么（原文有、摘要无）
-  a4 render  <outline.md> -o <out.html> --target-pages N
-  a4 topdf   <out.html> -o <out.pdf>             转曲输出可打印 PDF
+  a4 render  <outline.md> -o <out.html> --target-pages N [--pdf out.pdf] [--engine lite]
+  a4 topdf   <out.pdf|out.html> -o <out.pdf>    重做文字转曲（可选）
   a4 verify  <out.pdf> [--target-pages N] [--thumb <png>]
-  a4 env                                         环境自检
+  a4 env                                         环境自检（两条出片链分别报）
 
-解释器可用 A4_PYTHON 覆盖。
+解释器可用 A4_PYTHON 覆盖，引擎可用 A4_ENGINE=weasy|lite 覆盖。
 USAGE
     [ -z "$cmd" ] && exit 1 || exit 2
     ;;

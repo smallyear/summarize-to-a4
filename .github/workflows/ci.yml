@@ -62,7 +62,6 @@ jobs:
         run: python3 regress.py
 
       # 冒烟测试：真正产出一份 PDF，验证端到端可用（不只是单测）
-      # 冒烟测试：真正产出一份 PDF，验证端到端可用（不只是单测）
       - name: 端到端冒烟测试
         run: |
           set -euo pipefail
@@ -90,4 +89,99 @@ jobs:
           path: |
             /tmp/smoke/out.pdf
             /tmp/smoke/thumb.png
+          if-no-files-found: warn
+
+  # 降级链：模拟「干净的容器 / 受限沙箱」——没有 pango/cairo/GTK，也没有 ghostscript。
+  # 这正是上一版审核失败的环境：render 直接抛错，只能由调用方自建渲染脚本。
+  # 这里只装 pip 包 + 一个 TrueType 中文字体，验证 reportlab 链能独立出片。
+  fallback:
+    name: 降级链 (无 weasyprint / 无 gs)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 只装降级链依赖（不装任何 weasyprint 系统库）
+        run: |
+          python -m pip install --upgrade pip
+          pip install "reportlab>=4" pypdf Pillow
+
+      - name: 中文字体（TrueType 轮廓，reportlab 只能内嵌这种）
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=5
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+
+      - name: 确认主链确实不可用（这才是要测的场景）
+        run: |
+          if python -c "import weasyprint" 2>/dev/null; then
+            echo "::error::weasyprint 竟然能用，本 job 的环境假设不成立"
+            exit 1
+          fi
+          command -v gs && { echo "::error::不该有 ghostscript"; exit 1; } || true
+
+      - name: 环境自检（允许主链缺失，只要求降级链 ok）
+        run: |
+          set +e
+          ./scripts/a4 env | tee env.log
+          set -e
+          grep -q "engine weasy: 不可用" env.log
+          grep -q "engine lite : ok" env.log
+
+      - name: 降级链端到端出片
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lite && cd /tmp/lite
+          {
+            printf '%s\n' '# 降级链冒烟' ''
+            printf '%s\n' '## 一、结论' ''
+            printf '%s\n' '- 营收 **128.4 亿元**（+18.2%）。' ''
+            printf '%s\n' '- 判级：[[C]] 符合；[[ND]] 未披露。' ''
+            printf '%s\n' '## 二、对照' ''
+            printf '%s\n' '| 指标 | 2025 |' '|---|---|' '| 营收 | 128.4 |' ''
+            printf '%s\n' '> ! 原材料价格波动可能影响毛利率 1–3 个百分点。' ''
+            printf '%s\n' '```' '└ 否 → E' '```'
+          } > in.md
+          A4="$GITHUB_WORKSPACE/scripts/a4"
+          "$A4" render in.md -o out.html --pdf out.pdf --target-pages 1 --title "降级链冒烟"
+          "$A4" verify out.pdf --target-pages 1 --thumb thumb.png
+          test -s out.pdf
+          # 字体必须全部内嵌真字体（TrueType 子集），不能留未内嵌的 Type1/CID
+          python - <<'PY'
+          import pypdf
+          r = pypdf.PdfReader("out.pdf")
+          subs = []
+          for pg in r.pages:
+              for v in (pg["/Resources"].get("/Font") or {}).values():
+                  o = v.get_object()
+                  subs.append((str(o.get("/BaseFont")), str(o.get("/Subtype"))))
+          print("fonts:", subs)
+          assert len(r.pages) == 1, r.pages
+          assert subs, "PDF 里没有字体对象"
+          assert all(s != "/Type1" for _, s in subs), f"有未内嵌的 Type1 字体：{subs}"
+          assert any("TrueType" in s or s == "/Type0" for _, s in subs), subs
+          PY
+
+      - name: 降级链双栏
+        run: |
+          set -euo pipefail
+          cd /tmp/lite
+          A4="$GITHUB_WORKSPACE/scripts/a4"
+          "$A4" render in.md -o c2.html --pdf c2.pdf --target-pages 1 --columns 2 --title "降级链冒烟"
+          python -c "import pypdf,sys; print(len(pypdf.PdfReader('c2.pdf').pages)); sys.exit(0 if len(pypdf.PdfReader('c2.pdf').pages)==1 else 1)"
+
+      - name: 上传降级链产物
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-pdf-fallback
+          path: |
+            /tmp/lite/out.pdf
+            /tmp/lite/thumb.png
           if-no-files-found: warn

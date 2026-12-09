@@ -1,5 +1,9 @@
 # 渲染与自检
+# 出片有两条链，装任意一条即可：
+#   weasyprint  主链，排版最细；还需要系统库 libpango / libcairo / libgdk-pixbuf（见 README）
+#   reportlab   降级链，纯 Python，不需要任何系统库；无 GTK 的机器靠它出片
 weasyprint>=60
+reportlab>=4
 pypdfium2>=4
 pypdf>=3.9
 Pillow>=9
@@ -11,7 +15,8 @@ openpyxl>=3.1
 beautifulsoup4>=4.12
 requests>=2.28
 
-# 注：ghostscript 是系统依赖（gs 命令），pip 装不了。
+# 注：ghostscript 是**可选**的系统依赖（gs 命令），pip 装不了。
+#     有它就把文字转曲（页内 0 字体对象）；没有就交付内嵌字体子集版。
 #     macOS: brew install ghostscript
 #     Debian/Ubuntu: apt-get install ghostscript
 #

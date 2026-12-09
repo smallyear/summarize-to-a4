@@ -1,8 +1,8 @@
 ---
 name: summarize-to-a4
-description: 让 A4 纸变成你的第 N 块屏幕。把任意来源（文本、网页、PPTX、DOCX、PDF、XLSX、CSV）压缩成「尽量少纸张」的可打印 A4 PDF。适用于把长文档、培训材料、会议资料、政策文件、网页长文整理成 1–6 页速览版。产出矢量转曲 PDF，任何打印机都不会乱码；同时输出 Markdown 摘要便于二次编辑。原文前后矛盾时另出疑点清单，摘要绝不擅自修正原文。当用户要求"总结成几页纸""压缩成一页 A4""做成可打印的速览/一页纸/摘要 PDF"时使用。
+description: 让 A4 纸变成你的第 N 块屏幕。把任意来源（文本、网页、PPTX、DOCX、PDF、XLSX、CSV）压缩成「尽量少纸张」的可打印 A4 PDF。适用于把长文档、培训材料、会议资料、政策文件、网页长文整理成 1–6 页速览版。产出矢量 PDF，中文字体内嵌、装了 ghostscript 时自动转曲，任何打印机都不会乱码；同时输出 Markdown 摘要便于二次编辑。原文前后矛盾时另出疑点清单，摘要绝不擅自修正原文。当用户要求"总结成几页纸""压缩成一页 A4""做成可打印的速览/一页纸/摘要 PDF"时使用。
 license: MIT. 完整条款见 LICENSE。
-compatibility: 需要 Python 3.10+、ghostscript（gs）和中文字体（如 Noto Sans CJK）。Python 包见 requirements.txt。
+compatibility: 需要 Python 3.10+ 与中文字体（如 Noto Sans CJK）。出片有两条链，任一可用即可：weasyprint（还需 pango/cairo 运行库）或 reportlab（纯 Python，无系统库依赖）。ghostscript（gs）可选，只用于文字转曲。Python 包见 requirements.txt。
 ---
 
 # summarize-to-a4
@@ -14,7 +14,7 @@ compatibility: 需要 Python 3.10+、ghostscript（gs）和中文字体（如 No
 ## 它保证什么
 
 - **页数可控**：默认按源规模自动定目标页数，字号自动去凑，不靠手工试错。
-- **打印不乱码**：最终 PDF 经 ghostscript 文字转曲，页内 **0 个字体对象**，不依赖任何字体。
+- **打印不乱码**：中文字体一律**内嵌**（子集）。装了 ghostscript 就再做一遍文字转曲，页内 **0 个字体对象**，不依赖任何字体；没装也能交付内嵌字体版，`verify` 会如实标注「未转曲」。
 - **可返工**：中间态（全文 / 摘要 Markdown / HTML）全部落盘，改摘要不必重跑解析。
 - **不替原文撒谎**：原文自相矛盾处只标注、不擅自修正，另出一份疑点清单。
 
@@ -31,6 +31,36 @@ A4="<本 SKILL.md 所在目录>/scripts/a4"
 
 `A4` 也只是本回合的临时变量。**每条命令都要写全路径或先赋值同一行**，
 不要假设上一条命令里的变量还在。
+
+### 第 0 步：环境自检（先跑，再决定怎么做）
+
+```bash
+"$A4" env
+```
+
+它把两条出片链分开报：`engine weasy`（排版最细，需要 pango/cairo）与
+`engine lite`（reportlab，纯 Python）。**任一条 `ok` 就能出片**——看到
+`weasyprint` 不可用不代表这 skill 废了，`render` 会自己降级。
+
+最后一行 `status` 才是判定，退出码只跟它走：
+
+| status | 含义 | 该做什么 |
+|---|---|---|
+| `ready` | 出片 + 自检 + 各格式解析全齐 | 直接干 |
+| `degraded` | 能出片，但有可选依赖缺失（如只剩降级链、缺某个解析包） | 照样干，交付时说一句缺什么 |
+| `blocked` | 两条出片链都不可用（**唯一非零退出码**） | 装 `reportlab` 或 `weasyprint`，别自己写渲染脚本 |
+
+**依赖缺失时不要自建脚本。** 上一版就栽在这里：宿主没有 GTK 运行库，`a4 render`
+直接抛错，调用方只好自己写 800 行 reportlab 版式 + pypdf 校验，绕开整条官方链路。
+现在这类环境由 `--engine lite` 覆盖：
+
+| 缺什么 | 症状 | 正确做法（不是自建脚本） |
+|---|---|---|
+| weasyprint / pango / cairo / GTK | `a4 render` 报 `ImportError: libpango…` | 不用管：`render` 自动切降级链，warnings 里写明原因；也可显式 `--engine lite` |
+| reportlab（且 weasy 也不可用） | 命令返回 `ok:false` + `hint`，退出码 3 | 按 `a4 env` 里 `python:` 那一行的路径装：`<那个路径> -m pip install reportlab` |
+| ghostscript（`gs`） | 不转曲，PDF 里仍有内嵌字体对象 | 不装也能交付：字体是内嵌子集，打印通常正常；交付时一句「未转曲」 |
+| pypdfium2 | 缩略图渲不出来 | `verify` 自动改用 `gs` 或 `pdftoppm`；都没有就跳过缩略图并在 `notes` 里说明 |
+| 中文字体 | 中文变豆腐块，**`verify` 查不出来** | 装字体（Linux `fonts-noto-cjk`；降级链可用 `A4_CJK_FONT=/path/font.ttc:0` 指定），**不要交这份 PDF** |
 
 ### 第 1 步：解析
 
@@ -239,7 +269,7 @@ A4="<本 SKILL.md 所在目录>/scripts/a4"
 
 ### 第 4 步：确认后出 PDF
 
-**先跑一次 render（不 topdf）拿到实际版式，再把下面这段给用户看，等确认。**
+**先跑一次试排（不传 `--pdf`）拿到实际版式，再把下面这段给用户看，等确认。**
 试排很快，而且能提前发现压不下页——比让用户点头之后再返工强。
 
 **试排的 `--title` / `--subtitle` / `--footer` 必须与最终完全一致。** 标题占页头高度，换个短标题会让页数偏乐观——实测同一份内容，短标题下 8.4pt 报 1 页，正式标题下是 2 页。用占位符试排，等于用错的尺子量。
@@ -271,19 +301,34 @@ C 删除：<2–4 条>
 
 长文档问的是**深度**（清单过到底 vs 只标已见）；短文已经核完了，直接报结论。
 
-用户点头后：
+用户点头后（**一条命令出片**）：
 
 ```bash
 "$A4" render "<工作目录>/<name>.outline.md" -o "<工作目录>/<name>.html" \
+    --pdf "<工作目录>/<name>.pdf" \
     --target-pages <N> \
     --title "<标题>" --subtitle "<来源与规模>" --footer "<口径说明>"
-
-"$A4" topdf "<工作目录>/<name>.html" -o "<工作目录>/<name>.pdf"
 
 "$A4" verify "<工作目录>/<name>.pdf" --target-pages <N> --thumb "<工作目录>/<name>_thumb.png"
 ```
 
-`render.py` 有 10 个字号档（12.6 → 7.7pt）。它把 10 个档全算一遍，按 `(页数, 是否 ≥ 8.4pt, 折行浪费, -字号)` 排序取第一名——**先保证页数达标；页数相同时优先可读下限 8.4pt 以上；再比折行浪费；最后取字号大的**。内容很少会放大到 12.6pt 填满纸面，内容太多则一路降到 7.7pt。
+`--pdf` 让 render 一步出片：主链（weasyprint + gs）出转曲版；降级链（reportlab）
+出内嵌字体版。**不要拆成 render → topdf 两步**：拆分只在这条链能跑通时才有意义，
+而它恰恰是最容易断的地方。`topdf` 只留给「想单独重做转曲」：
+
+```bash
+"$A4" topdf "<工作目录>/<name>.pdf" -o "<工作目录>/<name>.outlined.pdf"
+```
+
+**用户说「别检查了，直接给终稿」时怎么办**（这不是绕规则，是规则本身）：
+
+- 跳过上面的确认块，直接跑上面两条命令出片；
+- 跳过 `cover`（覆盖核对）与 `errata`（疑点清单），缩略图人工质检也跳过；
+- **`verify` 仍然要跑**：它只读 PDF、不打扰用户，是「出片」的一部分而不是
+  「检查项」。只有用户连 PDF 校验都明确不要时才跳；
+- 交付语里一行交代：「按你的要求跳过了确认与疑点清单，PDF 已过机器自检（N 页 / A4 / 字体状态见下）」。
+
+`render.py` 有 10 个字号档（12.6 → 7.7pt）。它把 10 个档全算一遍，先筛掉超出目标页数的，再按 `(是否 ≥ 8.4pt, 折行浪费, -字号, 页数)` 排序取第一名——**先在能放下的档里挑；优先可读下限 8.4pt 以上；再比折行浪费；最后取字号大的**。内容很少会放大到 12.6pt 填满纸面，内容太多则一路降到 7.7pt。
 
 **8.4pt 是道悬崖，不是斜坡。** 8.4 装不下时不会退到 8.0，而是直接掉到「能装下的最大档」——因为 8.0 与 7.7 同为 N 页时两者都低于下限，再比折行浪费，折行更少的 7.7 胜出。所以内容刚好卡在边缘时，多写十几个字就可能造成 8.4 → 7.7 的两级跳。**别指望 8.0 兜底**：想拿 8.4 就把内容压到真的装得下。
 
@@ -293,7 +338,7 @@ C 删除：<2–4 条>
 
 `--title` / `--subtitle` / `--footer` 里的 `<` `>` `&` 会被自动转义，可以放心传文件名原文。
 
-返回 `font_pt`、`pages`、`overflow`、`warnings`、`trail`（每档的试算结果）。`--target-pages` 必须 ≥ 1，传 0 会直接报错。
+返回 `engine`（`weasy` / `lite`）、`font_pt`、`pages`、`overflow`、`outlined`（只在 `--pdf` 时有意义）、`warnings`、`trail`（每档的试算结果）。`--target-pages` 必须 ≥ 1，传 0 会直接报错。
 
 ### 分栏：默认就实测，不用你猜
 
@@ -344,6 +389,10 @@ C 删除：<2–4 条>
 | `--span-headings` | 小节标题通栏（也能防跨栏，但小节多时会多花页） |
 | `--auto-columns` | 已是默认行为，保留只为兼容旧调用 |
 
+降级链（`--engine lite`）没有 CSS 多栏，它用 reportlab 的**每页多 Frame** 实现分栏：
+`--pack-sections` / `--span-headings` 在那里恒等于「已开启」（小节整体不跨栏），
+传了也不报错；**单栏 / 双栏的实测择优同样生效**，判据完全共用。
+
 `pack` 在自动比较双栏时会**自动带上**；手动传 `--columns 2` 时仍需自己加。
 它同时做到「小节不跨栏」和「不浪费版面」。
 `--span-headings` 更简单，但实测在「很多超短小节」时会多花一页（18 个小节：自然 1 页 / 通栏 2 页 / 语义 1 页）。
@@ -363,16 +412,24 @@ C 删除：<2–4 条>
 | 字段 | 含义 | 处理 |
 |---|---|---|
 | `issues: 页数 N > 目标上限 M` | 真的压不下 | 回第 3 步砍 C 类，或问用户能否加页 |
-| `issues: 仍含字体对象` | `gs` 没跑成 | 检查 `gs --version`，用 `topdf.py` 重跑 |
+| `notes: 未转曲：含 N 个内嵌字体对象` | 没装 `gs`，或用的是降级链 | **正常**，字体已内嵌子集；要绝对 0 字体对象就装 gs 后 `a4 topdf <name>.pdf -o <name>.pdf` |
+| `issues: PDF 仍含 N 个字体对象` | 只在传了 `--require-outlined` 时出现 | 装 gs 后重跑，否则去掉该参数 |
 | `issues: 页面尺寸不是 A4` | CSS `@page` 被改坏 | 别手工改 CSS |
 | `notes: 页数 N 少于目标上限 M` | **正常**，内容本来就少 | 不用管 |
-| `notes: 末页仅填充 X%` | 还能再省一页 | 用 `--target-pages N-1` 重跑一次 render+topdf+verify |
+| `notes: 末页仅填充 X%` | 还能再省一页 | 用 `--target-pages N-1` 重跑一次 render+verify |
 
 `notes` 不是错误，`ok` 为 `true` 时可以正常交付。
+
+**`verify` 自己也会降级，不会因为环境缺东西就跑不起来**：缺 `pypdfium2` 就改用
+`gs` 或 `pdftoppm` 渲缩略图，三者都没有就跳过缩略图并写进 `notes`（页数与字体
+检查不受影响）；连 `pypdf` 都没有时它返回 `verified:false`，**这种结果不能当通过**：
+按提示装 `pypdf` 后重跑。
 
 `font_pt` 落到 7.7 且 `overflow:true`，说明这张纸已经被榨干，别再缩字，回去砍内容。
 
 **务必自己看一眼 `<name>_thumb.png`**——缩略图是 3 列网格，能一眼看出"某页太空/太挤/标题落单/表格断列"，这是唯一有效的人工质检。看完再决定要不要按 `notes` 压页。
+（用户明确要求「免确认、别检查」时，这一眼按第 4 步的规则跳过，并在交付语里说明；
+`verify` 的机器自检仍然要跑。）
 
 **疑点清单落盘成 `<name>.errata.md`，一行一条，证据写在同一格**：
 
@@ -391,18 +448,32 @@ C 删除：<2–4 条>
 ## 依赖
 
 ```bash
-"$A4" env     # 一条命令自检全部依赖，缺什么会直接打出来
+"$A4" env     # 一条命令自检全部依赖：两条出片链各自的状态 + 解析 + gs
 ```
 
-它会检查：`weasyprint / pypdfium2 / pypdf / PIL`（渲染与自检）、`docx / openpyxl / bs4 / requests / pptx`（各格式解析）、`gs`（转曲）、`slidep`（可选，PPTX 走结构化抽取）。
+| 用途 | 需要 | 缺了会怎样 |
+|---|---|---|
+| 运行时 | **Python 3.10+** | 什么都跑不了 |
+| 出片（任选其一） | **`weasyprint`**（+ 系统库 `libpango`、`libcairo`、`libgdk-pixbuf`） | 主链不可用，自动切 reportlab |
+| 出片（任选其一） | **`reportlab`**（纯 Python） | 主链又不可用时无片可出，命令会提示装它 |
+| 自检 | `pypdf`（必需）、`pypdfium2` + `Pillow`（缩略图，可选） | 仍能查页数/字体；缩略图退化到 `gs`/`pdftoppm`，都没有就跳过 |
+| 解析各格式 | `python-pptx`、`python-docx`、`openpyxl`、`beautifulsoup4`、`requests` | 对应格式抽不出来 |
+| 文字转曲 | `ghostscript`（`gs`）—— **可选** | 交付内嵌字体版，打印通常正常；要 0 字体对象才需要它 |
+| 中文字体 | **必需**，如 `Noto Sans CJK`。降级链只认 TrueType 轮廓（可用 `A4_CJK_FONT` 指定） | 中文静默变豆腐块，`verify` 查不出来；`render` 会报警告 |
+| 可选 | `slidep`（PPTX 结构化抽取，缺失时回退 `python-pptx`） | 只影响细节完整度 |
 
-缺包用 `"$A4"` 对应的解释器装：先 `"$A4" env` 看最后一行打印的 `python:` 路径，再 `<那个路径> -m pip install <包>`。**不要往系统 python 装**。
+缺包用 `"$A4"` 对应的解释器装：先 `"$A4" env` 看 `python:` 那一行的路径，再 `<那个路径> -m pip install <包>`。**不要往系统 python 装**。
 
-`gs` 缺失时 `topdf.py` 会降级输出未转曲版本并 warning——此时必须告知用户"这份打印可能乱码"。
-
-**缺中文字体**时不会报错，PDF 里的中文会静默变成豆腐块（空心方框），**`verify` 也查不出来**（转曲后只剩路径，看不出字形对不对）。所以 `render.py` 在渲染前会用 `fc-list :lang=zh` 主动查一次，缺字体就在返回的 `warnings` 里报「系统缺少中文字体」。看到这条就直接告诉用户装字体（Linux：`fonts-noto-cjk`），不要交出这份 PDF。
+**「缺依赖 → 自己写渲染脚本」是明确禁止的错解**，上一版就被这么绕过：
+两条链都在 `scripts/` 里，降级链不需要任何系统库。真要装东西，装的是
+`reportlab` 或 `ghostscript`，不是新写一套排版。
 
 **`weasyprint` 在 macOS 上必须先 `a4env.prepare()` 才能 import**（要设 `DYLD_FALLBACK_LIBRARY_PATH`）。裸 `import weasyprint` 一定失败，那不是缺包，别去 `pip install`。`scripts/a4` 已经把这一步包进去了，所以别绕开它直接调 `render.py`。
+
+**降级链的字体边界**：reportlab 只能内嵌 TrueType（glyf）轮廓。PingFang 与
+Noto CJK 的 `.otf` 是 CFF，注册会失败并被跳过；`pdf_lite` 会依次试
+`STHeiti`/`Songti`/`wqy-zenhei`/`NotoSansCJK.ttc` 等候选，最后才退回未嵌入的
+CID 字体并在 warnings 里明说。要指定字体：`A4_CJK_FONT=/path/font.ttc:0`（冒号后是 ttc 的子字体序号）。
 
 ## 排版细节
 
@@ -410,7 +481,7 @@ C 删除：<2–4 条>
 
 ## 常见坑
 
-- **字体**：macOS 的 PingFang 以 OpenType/CFF 嵌入，直接打印会乱码。**必须走 `topdf.py` 的转曲链路**，不要自己 `HTML().write_pdf()` 就算完。
+- **字体**：macOS 的 PingFang 以 OpenType/CFF 嵌入，直接打印会乱码。所以要么走 `gs` 转曲（`a4 render --pdf` 自带），要么用降级链的 TrueType 内嵌。**不要自己 `HTML().write_pdf()` 就算完**，也不要自己拼 reportlab 脚本——`--engine lite` 已经做了这件事。
 - **fontconfig 缓存**：`a4env.py` 把 `cachedir` 写在 `include` **之前**——顺序反了的话系统默认的 `/opt/homebrew/var/cache/fontconfig` 仍然生效，重建缓存时会去动那个目录，在受管控环境里会被拦成"删除用户文件"。**不要动这个顺序**，也不要绕过 `a4env` 直接 import weasyprint。
 - **不要手工调字号**：想更紧凑就降 `--target-pages`，或砍 C 类内容。手工改 CSS 会破坏档位一致性。
 - **表格别塞长句**：单元格不换行支持，长句会撑宽整列，破坏版面。

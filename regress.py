@@ -58,6 +58,31 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     results.append((name, ok, detail))
 
 
+def pdf_pages(path: Path) -> int:
+    r = subprocess.run(
+        [PY, "-c", "import sys,pypdf;print(len(pypdf.PdfReader(sys.argv[1]).pages))", str(path)],
+        capture_output=True, text=True)
+    return int(r.stdout.strip()) if r.returncode == 0 else -1
+
+
+def pdf_fonts(path: Path) -> list[tuple[str, str]]:
+    """PDF 里每个字体对象：(BaseFont, Subtype)。用来判断有没有未内嵌的字体泄漏。"""
+    r = subprocess.run(
+        [PY, "-c",
+         "import sys,json,pypdf\n"
+         "d=pypdf.PdfReader(sys.argv[1])\n"
+         "out=[]\n"
+         "for pg in d.pages:\n"
+         "  for v in (pg['/Resources'].get('/Font') or {}).values():\n"
+         "    o=v.get_object(); out.append([str(o.get('/BaseFont')), str(o.get('/Subtype'))])\n"
+         "print(json.dumps(out))", str(path)],
+        capture_output=True, text=True)
+    try:
+        return [tuple(x) for x in json.loads(r.stdout.strip().splitlines()[-1])]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def w(name: str, text: str) -> Path:
     p = WORK / name
     p.write_text(text, encoding="utf-8")
@@ -675,12 +700,6 @@ def t_columns() -> None:
     # 自洽性：render 声称的页数，必须等于真正生成 PDF 的页数。
     # 曾经因为 solve() 内部用的 span 与输出时重算的 span 不一致，
     # 出现「render 说 1 页、实际 2 页」，只有 verify 才会发现。这里直接卡死。
-    def pdf_pages(path) -> int:
-        r = subprocess.run(
-            [PY, "-c", "import sys,pypdf;print(len(pypdf.PdfReader(sys.argv[1]).pages))", str(path)],
-            capture_output=True, text=True)
-        return int(r.stdout.strip()) if r.returncode == 0 else -1
-
     for label, md_path, extra in (
         ("分栏+语义", p6, ["--columns", "2", "--pack-sections"]),
         ("自动分栏", item_md, ["--auto-columns"]),
@@ -939,8 +958,165 @@ def t_entry() -> None:
         return
     check("入口·scripts/a4 可执行", os.access(a4, os.X_OK), "")
     p = subprocess.run([str(a4), "env"], capture_output=True, text=True)
-    check("入口·a4 env 自检通过", p.returncode == 0 and "render ok" in p.stdout,
-          (p.stdout + p.stderr)[:300])
+    # 任一条出片链可用即通过：主链与降级链是替代关系，不是叠加关系
+    check("入口·a4 env 自检通过",
+          p.returncode == 0 and ("engine weasy: ok" in p.stdout
+                                 or "engine lite : ok" in p.stdout),
+          (p.stdout + p.stderr)[:400])
+    check("入口·a4 env 报出两条链的状态",
+          "engine weasy" in p.stdout and "engine lite" in p.stdout, p.stdout[:300])
+    # 退出码只表达 blocked / 非 blocked：缺可选能力时是 degraded 但仍然 0
+    check("入口·a4 env 用 status 行给判定",
+          any(ln.startswith("status") and ("ready" in ln or "degraded" in ln)
+              for ln in p.stdout.splitlines()), p.stdout[-200:])
+
+
+# ---------------------------------------------------------------- 降级链
+def t_lite() -> None:
+    """降级链（reportlab）：宿主没 GTK / 没 gs 时仍然能出 A4 PDF。
+
+    这一组测试存在的原因：上一版把出片主链死绑在 weasyprint + ghostscript 上，
+    遇到只有 pip 包的干净环境直接报废，只能由调用方自己写渲染脚本。
+    """
+    md = w("lite.md", """# 降级链
+
+## 一、结论
+
+- 条目一：二十字左右的内容条目。
+- 条目二：带 **粗体** 与 `code` 的条目。
+- 判级：[[C]] 符合；[[ND]] 未披露。
+
+## 二、对照
+
+| 指标 | 2025 |
+|---|---|
+| 营收 | 128.4 |
+| 毛利率 | 34.2% |
+
+> ! 警示块内容。
+
+> 提示块内容。
+
+```
+└ 否 → E
+```
+""")
+    html, pdf = WORK / "lite.html", WORK / "lite.pdf"
+    d, _ = run("render", str(md), "-o", str(html), "--pdf", str(pdf),
+               "--target-pages", "1", "--engine", "lite", "--title", "降级链")
+    check("降级链·render 一步出 PDF", d.get("engine") == "lite" and pdf.exists(),
+          json.dumps(d, ensure_ascii=False)[:300])
+    check("降级链·声称页数==实际页数", d.get("pages") == pdf_pages(pdf),
+          f"声称 {d.get('pages')}，实际 {pdf_pages(pdf)}")
+    check("降级链·HTML 中间态仍落盘",
+          html.exists() and "<table>" in html.read_text(encoding="utf-8"), "")
+
+    v, _ = run("verify", str(pdf), "--target-pages", "1")
+    check("降级链·verify 能跑通", v.get("verified") and v.get("ok"),
+          json.dumps(v, ensure_ascii=False)[:300])
+    fonts = pdf_fonts(pdf)
+    check("降级链·字体全部内嵌（无 Type1 泄漏）",
+          bool(fonts) and all(sub != "/Type1" for _, sub in fonts), str(fonts))
+
+    # 转曲是「装了 gs 才做得到」的加保险：没有就如实报，不能默默当成已转曲
+    v2, rc2 = run("verify", str(pdf), "--require-outlined", expect_fail=True)
+    check("降级链·要求转曲时如实报未转曲",
+          rc2 == 1 and any("转曲" in x for x in v2.get("issues", [])),
+          json.dumps(v2, ensure_ascii=False)[:300])
+
+    # 双栏（reportlab 原生多 Frame）也要能落在目标页数内
+    d2, _ = run("render", str(md), "-o", str(WORK / "lite2.html"),
+                "--pdf", str(WORK / "lite2.pdf"), "--target-pages", "1",
+                "--engine", "lite", "--columns", "2", "--title", "降级链")
+    check("降级链·双栏可用且页数自洽",
+          d2.get("columns") == 2 and d2.get("pages") == pdf_pages(WORK / "lite2.pdf"),
+          json.dumps(d2, ensure_ascii=False)[:200])
+
+    # 自动降级：weasyprint import 失败时必须自己切过去，不能抛错，也不能要求调用方
+    # 另写脚本。这里把探测函数固定成失败来模拟「没有 GTK 运行库」的宿主。
+    code = (
+        "import sys\n"
+        "sys.path.insert(0,'" + str(SCRIPTS) + "')\n"
+        "import render\n"
+        "render.weasy_available=lambda:(False,'ImportError: libpango not found')\n"
+        "sys.argv=['render.py',sys.argv[1],'-o',sys.argv[2],'--pdf',sys.argv[3],"
+        "'--target-pages','1','--title','X']\n"
+        "sys.exit(render.main())\n"
+    )
+    auto_pdf = WORK / "auto.pdf"
+    r = subprocess.run([PY, "-c", code, str(md), str(WORK / "auto.html"), str(auto_pdf)],
+                       capture_output=True, text=True)
+    auto = {}
+    for line in reversed(r.stdout.strip().splitlines()):
+        try:
+            auto = json.loads(line)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    check("降级链·weasyprint 不可用时自动切 lite",
+          auto.get("engine") == "lite" and auto_pdf.exists(),
+          (r.stdout + r.stderr)[-300:])
+    check("降级链·切换原因写进 warnings",
+          any("weasyprint 不可用" in x for x in auto.get("warnings", [])),
+          str(auto.get("warnings")))
+
+    # 两条链都没了：必须给出可执行的下一步，而不是堆栈
+    r2 = subprocess.run(
+        [PY, "-c",
+         "import sys,runpy;sys.path.insert(0,'" + str(SCRIPTS) + "');"
+         "sys.modules['reportlab']=None;sys.modules['weasyprint']=None;"
+         "sys.argv=['render.py',sys.argv[1],'-o',sys.argv[2],'--target-pages','1']\n"
+         "runpy.run_path('" + str(SCRIPTS / "render.py") + "',run_name='__main__')",
+         str(md), str(WORK / "none.html")],
+        capture_output=True, text=True)
+    check("降级链·两条链都不可用时给出安装提示",
+          r2.returncode == 3 and "reportlab" in r2.stdout,
+          (r2.stdout + r2.stderr)[-300:])
+
+
+# ---------------------------------------------------------------- 自检兜底
+def t_verify_fallback() -> None:
+    """自检不能因为「缺渲染器 / 缺 pypdf」就整个不可用。"""
+    md = w("vf.md", "## 节\n\n正文内容。\n")
+    run("render", str(md), "-o", str(WORK / "vf.html"),
+        "--pdf", str(WORK / "vf.pdf"), "--target-pages", "1", "--engine", "lite")
+    pdf = WORK / "vf.pdf"
+    empty_path = WORK / "nobin"
+    empty_path.mkdir(exist_ok=True)
+
+    # 没有 pypdfium2、也没有 gs/pdftoppm：页数与字体仍要查，缩略图如实说没做
+    code = (
+        "import sys,runpy\n"
+        "sys.modules['pypdfium2']=None\n"
+        "sys.path.insert(0,'" + str(SCRIPTS) + "')\n"
+        "sys.argv=['verify.py',sys.argv[1],'--target-pages','1']\n"
+        "runpy.run_path('" + str(SCRIPTS / "verify.py") + "',run_name='__main__')\n"
+    )
+    r = subprocess.run([PY, "-c", code, str(pdf)], capture_output=True, text=True,
+                       env={**os.environ, "PATH": str(empty_path)})
+    out = {}
+    for line in reversed(r.stdout.strip().splitlines()):
+        try:
+            out = json.loads(line)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    check("verify 兜底·无渲染器仍报页数与字体",
+          r.returncode == 0 and out.get("verified") and out.get("pages") == 1,
+          (r.stdout + r.stderr)[-300:])
+    check("verify 兜底·缩略图缺失写进 notes",
+          any("渲染器" in x for x in out.get("notes", [])), str(out.get("notes")))
+
+    # 连 pypdf 都没有：必须说「未验证」，不能返回 ok:true
+    r2 = subprocess.run(
+        [PY, "-c",
+         "import sys,runpy;sys.modules['pypdf']=None;"
+         "sys.path.insert(0,'" + str(SCRIPTS) + "');"
+         "sys.argv=['verify.py',sys.argv[1]]\n"
+         "runpy.run_path('" + str(SCRIPTS / "verify.py") + "',run_name='__main__')",
+         str(pdf)], capture_output=True, text=True)
+    check("verify 兜底·缺 pypdf 时明确「未验证」",
+          r2.returncode == 3 and '"verified": false' in r2.stdout, r2.stdout[-200:])
 
 
 def main() -> int:
@@ -950,7 +1126,8 @@ def main() -> int:
         t_tables, t_escape, t_multi_h1, t_blocks, t_notes, t_encoding,
         t_html_extract, t_pptx, t_pptx_images, t_docx, t_xlsx_header, t_pdf_annot,
         t_verify, t_columns, t_tiers, t_guards,
-        t_fontconfig, t_cjk_font, t_tmpdirs, t_tier_pick, t_facts, t_cover, t_entry,
+        t_fontconfig, t_cjk_font, t_tmpdirs, t_tier_pick, t_facts, t_cover,
+        t_entry, t_lite, t_verify_fallback,
     ):
         try:
             fn()

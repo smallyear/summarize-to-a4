@@ -10,7 +10,7 @@
 一个 [Agent Skill](https://agentskills.io/specification)：长文档进来，1–6 页速览版出去。
 
 ```
-40 页 PPT  ──> 2 页 A4（矢量转曲，任何打印机都不乱码）
+40 页 PPT  ──> 2 页 A4（矢量 PDF / 字体内嵌 / 有 gs 就转曲）
 网页长文   ──> 1 页 A4
 财务表格   ──> 整表保留，不压缩
 ```
@@ -21,7 +21,9 @@
 
 | 常见坑 | 这里的做法 |
 |---|---|
-| 中文字体嵌进 PDF，换台打印机就乱码 | 最终 PDF 经 ghostscript **文字转曲**，页内 0 个字体对象，不依赖任何字体 |
+| 中文字体嵌进 PDF，换台打印机就乱码 | 字体一律**内嵌子集**；装了 ghostscript 再做**文字转曲**，页内 0 个字体对象，不依赖任何字体 |
+| 环境缺系统库，渲染直接起不来 | 出片有**两条链**：weasyprint（最细）与 reportlab（纯 Python）。前者 import 失败时自动切后者，不需要自己写脚本 |
+| 出片链路一断就得重写工具 | `a4 render --pdf` 一步出片；`verify` 自带渲染器三级兜底（pypdfium2 → gs → pdftoppm） |
 | 内容多少不知道排几页，手工试错 | 按源规模定目标页数，**10 档字号自动降级**（12.6 → 7.7pt）去凑 |
 | 压得狠了就丢关键信息 | A/B/C 三档分级：结论文本必留，并列项合并，过程描述删除 |
 | 改一版摘要要重跑整套解析 | 中间态（原文 / 摘要 Markdown / HTML）全部落盘 |
@@ -44,28 +46,43 @@ Pi / Claude Code / 其他实现了 Agent Skills 规范的宿主都能读。
 ~/.agents/skills/summarize-to-a4/scripts/a4 env
 ```
 
-一条命令自检全部依赖，缺什么会直接打出来。
+一条命令自检全部依赖，缺什么会直接打出来。最后一行 `status`：
+`ready`（全齐）/ `degraded`（能出片，缺可选能力）/ `blocked`（两条出片链都不可用，
+唯一非零退出码）。
 
-| 用途 | 需要 |
-|---|---|
-| 运行时 | **Python 3.10+** |
-| 渲染与自检 | `weasyprint`、`pypdfium2`、`pypdf`、`Pillow` |
-| 解析各格式 | `python-pptx`、`python-docx`、`openpyxl`、`beautifulsoup4`、`requests` |
-| 文字转曲 | `ghostscript`（`gs`）—— **必装**，否则打印可能乱码 |
-| 中文字体 | **必装**，如 `Noto Sans CJK`。缺失时中文静默变豆腐块，`verify` 查不出来；`render` 会报警告 |
-| 可选 | `slidep`（PPTX 结构化抽取，缺失时回退 `python-pptx`） |
+| 用途 | 需要 | 缺了会怎样 |
+|---|---|---|
+| 运行时 | **Python 3.10+** | 什么都跑不了 |
+| 出片（任选其一） | `weasyprint` + 系统库 `libpango`/`libcairo`/`libgdk-pixbuf` | 主链不可用，自动切 reportlab |
+| 出片（任选其一） | `reportlab`（纯 Python，无系统库） | 主链又不可用时无片可出，命令会提示装它 |
+| 自检 | `pypdf`（必需）、`pypdfium2` + `Pillow`（缩略图，可选） | 仍能查页数与字体；缩略图退化到 `gs`/`pdftoppm` |
+| 解析各格式 | `python-pptx`、`python-docx`、`openpyxl`、`beautifulsoup4`、`requests` | 对应格式抽不出来 |
+| 文字转曲 | `ghostscript`（`gs`）—— **可选** | 交付内嵌字体子集版，打印通常正常 |
+| 中文字体 | **必装**，如 `Noto Sans CJK`。降级链只认 TrueType 轮廓，可用 `A4_CJK_FONT` 指定 | 中文静默变豆腐块，`verify` 查不出来；`render` 会报警告 |
+| 可选 | `slidep`（PPTX 结构化抽取，缺失时回退 `python-pptx`） | 只影响细节完整度 |
 
 ```bash
-# macOS
-brew install ghostscript
+# 最小可用（纯 pip，无任何系统库）：reportlab 出片
 pip install -r requirements.txt
 
-# Debian/Ubuntu：系统包（含中文字体与 gs）
+# 想要最好的排版（macOS）
+brew install pango libffi ghostscript
+# Debian/Ubuntu：主链需要的系统库 + 中文字体
 apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b \
                    libcairo2 libgdk-pixbuf-2.0-0 fonts-noto-cjk ghostscript
 ```
 
-> `ghostscript` 是系统依赖（`gs` 命令），pip 装不了，必须单独装。
+> `ghostscript` 是系统依赖（`gs` 命令），pip 装不了，**可选**：不装照样出可打印 PDF。
+
+### 两条出片链
+
+| 链 | 什么时候用 | 依赖 | 差在哪 |
+|---|---|---|---|
+| **weasyprint**（主链） | 默认 | pango/cairo/GTK 运行库 | CSS 分页最细：语义分栏、通栏标题、精确 `break-*` |
+| **reportlab**（降级链） | 主链 import 失败时**自动**切 | 只要 `reportlab` | 无 CSS：单/双栏（原生多 Frame）、小节不跨栏、表格跨页重复表头；字号与栏数判据与主链共用 |
+
+引擎选择是自动的，原因会写进 `warnings`；也可 `a4 render --engine lite` 强制。
+两条链共用同一份 Markdown 解析与字号档位——**不会出现同一个 outline 排出两种内容**。
 
 > **macOS 注意**：`weasyprint` 必须先 `a4env.prepare()` 设好 `DYLD_FALLBACK_LIBRARY_PATH` 才能 import。裸 `import weasyprint` 一定失败，那不是缺包，别急着 `pip install`。`scripts/a4` 已经把这一步包进去了——**所有调用都走它**。
 
@@ -86,15 +103,16 @@ $A4 facts work/report.source.md -o work/report.facts.md
 # 2b. 自查覆盖：原文有、摘要没有的日期/数值，外加判据句清单
 $A4 cover work/report.source.md work/report.outline.md -o work/report.cover.md
 
-# 3. 出 PDF（自动选字号凑到目标页数）
-$A4 render work/report.outline.md -o work/report.html \
+# 3. 一步出片：HTML 中间态 + PDF（自动选字号凑到目标页数）
+$A4 render work/report.outline.md -o work/report.html --pdf work/report.pdf \
     --target-pages 2 --title "季度经营报告" --subtitle "来源：report.pptx（32 页）"
 
 # 栏数默认实测择优；想强制双栏（并保证小节不跨栏）就这样写
-$A4 render work/rules.outline.md -o work/rules.html \
+$A4 render work/rules.outline.md -o work/rules.html --pdf work/rules.pdf \
     --target-pages 1 --columns 2 --pack-sections --title "..."
 
-$A4 topdf work/report.html -o work/report.pdf
+# 已经出过片、只想重做文字转曲（可选）
+$A4 topdf work/report.pdf -o work/report.outlined.pdf
 
 # 4. 自检：页数 / A4 / 字体残留 / 末页填充度 + 缩略图
 $A4 verify work/report.pdf --target-pages 2 --thumb work/thumb.png
@@ -191,7 +209,7 @@ $A4 verify work/report.pdf --target-pages 2 --thumb work/thumb.png
 ## 输出示例
 
 ```
-report.pdf          矢量转曲，0 字体对象，A4，打印即用
+report.pdf          矢量 PDF，A4，打印即用（有 gs 时转曲、0 字体对象）
 report.outline.md   摘要源文件，可直接改
 report.errata.md    疑点清单（P0/P1，每条给两处原文定位；空则不出）
 report.facts.md     原子事实表，核对用（长文档才生成）
@@ -226,12 +244,13 @@ HTML 抽取去重、PPTX 备注、DOCX 内容控件、XLSX 表头启发式、PDF
 
 ```
 SKILL.md                    技能说明（Agent 读这个）
-scripts/a4                  统一入口：extract / facts / render / topdf / verify / env
+scripts/a4                  统一入口：extract / facts / cover / render / topdf / verify / env
 scripts/extract.py          任意格式 -> Markdown
 scripts/facts.py            原子事实抽取（数字/日期/口径/结论），核对矛盾用
 scripts/cover.py            覆盖比对：原文有、摘要没有的日期/数值 + 判据句清单
-scripts/render.py           Markdown -> A4 HTML（自动选字号）
-scripts/topdf.py            HTML -> PDF（ghostscript 转曲）
+scripts/render.py           Markdown -> A4（HTML + PDF，自动选引擎/字号/栏数）
+scripts/pdf_lite.py         降级链：reportlab 出片（无 GTK / 无 gs 也能跑）
+scripts/topdf.py            单独重做文字转曲（可选，不是必需步骤）
 scripts/verify.py           自检 + 缩略图
 scripts/a4env.py            weasyprint 环境准备 + fontconfig 隔离
 references/layout-spec.md   版面规格、字号档位、分页铁律
@@ -246,4 +265,4 @@ requirements.txt            Python 依赖
 
 [MIT](LICENSE) © 2026 smallyear
 
-使用到的第三方组件（weasyprint、ghostscript、pypdfium2 等）按各自许可分发，本仓库未内嵌其代码。
+使用到的第三方组件（weasyprint、reportlab、ghostscript、pypdfium2 等）按各自许可分发，本仓库未内嵌其代码。

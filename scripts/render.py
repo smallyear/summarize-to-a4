@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Markdown 概要 -> A4 分页 HTML，字号按目标页数自动降级。
+"""Markdown 摘要 -> A4 打印稿（HTML 中间态 + PDF），字号按目标页数自动降级。
+
+两条出片链，语法与选档规则共用：
+- **主链 weasyprint**：排版最细（真 CSS 分页、语义分栏），需要 pango/cairo 运行库。
+- **降级链 reportlab**：纯 Python，只要 reportlab 就能出片（见 pdf_lite.py）。
+  weasyprint import 失败时**自动切过去**，不需要调用方另写脚本。
 
 输入是「已整理好的摘要 Markdown」，不是原始全文。
 支持的 Markdown 子集：`#` / `##` / `###` 标题、段落、`- ` 列表、GFM 表格、
@@ -11,6 +16,7 @@ from __future__ import annotations
 import argparse
 import html as htmllib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -203,37 +209,35 @@ def is_table_row(line: str, ncol: int | None = None) -> bool:
     return len(cells) >= 2 and all(c.strip() for c in cells)
 
 
-def parse_table(lines: list[str], i: int) -> tuple[str, int]:
+def parse_table(lines: list[str], i: int) -> tuple[dict, int]:
     header = split_row(lines[i])
     ncol = len(header)
     i += 2
     rows = []
     while i < len(lines) and lines[i].strip() and is_table_row(lines[i], ncol):
         r = split_row(lines[i])
-        if len(r) < ncol:  # 缺列补齐，否则 weasyprint 会渲染出残缺表格
+        if len(r) < ncol:  # 缺列补齐，否则会渲染出残缺表格
             r += [""] * (ncol - len(r))
         elif len(r) > ncol:  # 多出来的并进末格，别丢数据
             r = r[: ncol - 1] + [" ".join(r[ncol - 1:])]
-        rows.append(r)
-        i += 1
-    out = ["<table><thead><tr>"]
-    out += [f"<th>{inline(h)}</th>" for h in header]
-    out.append("</tr></thead><tbody>")
-    for r in rows:
         # 整行着色：行里任一处出现判级标签，就把该行染成对应底色（速查表靠颜色扫读）
         joined = " ".join(r)
         cls = ""
         for key in ("C", "ND", "E", "NA"):
             if f"[[{key}]]" in joined:
-                cls = f' class="row-{key.lower()}"'
+                cls = f"row-{key.lower()}"
                 break
-        out.append(f"<tr{cls}>" + "".join(f"<td>{inline(c)}</td>" for c in r) + "</tr>")
-    out.append("</tbody></table>")
-    return "".join(out), i
+        rows.append((r, cls))
+        i += 1
+    return {"t": "table", "header": header, "rows": rows}, i
 
 
-def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
-    """返回 (正文HTML, 文档标题或None)。
+def md_blocks(md: str, given_title: str | None = None) -> tuple[list[dict], str | None]:
+    """把受限 Markdown 解析成「块」列表，返回 (blocks, 文档标题或None)。
+
+    为什么单独抽一层：出片有两条链（weasyprint 主链、reportlab 降级链），
+    **语法解析必须是同一份**，否则同一个 outline 在两条链上会排出不同内容。
+    这里只解析结构，不碰排版：块里保留原始文本，各自去渲染。
 
     传了 given_title（命令行 --title）时，正文里的 `#` 全部降为 `##` 小节；
     其中与 given_title 完全相同的那个直接丢弃——否则页顶大标题和第一个小节
@@ -241,7 +245,7 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
     没传时第一个 `#` 当文档标题，后续 `#` 降为 `##`，不会静默丢标题。
     """
     lines = md.replace("\r\n", "\n").split("\n")
-    out: list[str] = []
+    out: list[dict] = []
     doc_title: str | None = None
     i, n = 0, len(lines)
 
@@ -254,7 +258,7 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
             continue
 
         if line == "---":
-            out.append("<hr>")
+            out.append({"t": "hr"})
             i += 1
             continue
 
@@ -266,8 +270,7 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
                 code.append(lines[i].rstrip())
                 i += 1
             i += 1  # 跳过结尾围栏
-            body_code = htmllib.escape("\n".join(code), quote=False)
-            out.append(f"<pre>{body_code}</pre>")
+            out.append({"t": "pre", "text": "\n".join(code)})
             continue
 
         m = re.match(r"^(#{1,4})\s+(.*)$", line)
@@ -281,23 +284,23 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
                 elif given_title is not None and text.strip() == given_title.strip():
                     pass  # 与 --title 重复：丢掉，不要渲染成小节
                 else:
-                    out.append(f"<h2>{inline(text)}</h2>")
+                    out.append({"t": "h2", "text": text})
             elif lvl == 2:
-                out.append(f"<h2>{inline(text)}</h2>")
+                out.append({"t": "h2", "text": text})
             else:
-                out.append(f"<h3>{inline(text)}</h3>")
+                out.append({"t": "h3", "text": text})
             i += 1
             continue
 
         if is_table_start(lines, i):
-            html_tbl, i = parse_table(lines, i)
-            out.append(html_tbl)
+            block, i = parse_table(lines, i)
+            out.append(block)
             continue
 
         if line.startswith(">"):
             # 连续的 > 行按是否以 ! 开头切块：普通行合成一个灰底块，
             # 带 ! 的行单独成橙底警示块，两者相邻时不互相染色。
-            blocks: list[tuple[bool, list[str]]] = []
+            groups: list[tuple[bool, list[str]]] = []
             while i < n and lines[i].strip().startswith(">"):
                 piece = lines[i].strip().lstrip(">").strip()
                 i += 1
@@ -306,18 +309,16 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
                 warn = piece.startswith("!")
                 if warn:
                     piece = piece.lstrip("!").strip()
-                if blocks and blocks[-1][0] == warn:
-                    blocks[-1][1].append(piece)
+                if groups and groups[-1][0] == warn:
+                    groups[-1][1].append(piece)
                 else:
-                    blocks.append((warn, [piece]))
-            for warn, pieces in blocks:
-                cls = "warn" if warn else "note"
-                out.append(f'<div class="{cls}">{inline(" ".join(pieces))}</div>')
+                    groups.append((warn, [piece]))
+            for warn, pieces in groups:
+                out.append({"t": "warn" if warn else "note", "text": " ".join(pieces)})
             continue
 
         if OL.match(line) or re.match(r"^[-*]\s+", line):
             ordered = bool(OL.match(line))
-            tag = "ol" if ordered else "ul"
             items = []
             while i < n:
                 ln = lines[i].strip()
@@ -334,7 +335,7 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
                         break
                 else:
                     break
-            out.append(f"<{tag}>" + "".join(f"<li>{inline(x)}</li>" for x in items) + f"</{tag}>")
+            out.append({"t": "ol" if ordered else "ul", "items": items})
             continue
 
         # 段落：遇空行或任何一个块级起始就停（独立成段，不再跨行拼接）。
@@ -350,9 +351,43 @@ def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
                 i += 1
             else:
                 break
-        out.append(f"<p>{inline(' '.join(buf))}</p>")
+        out.append({"t": "p", "text": " ".join(buf)})
 
-    return "\n".join(out), doc_title
+    return out, doc_title
+
+
+def block_html(b: dict) -> str:
+    """一个块 -> HTML 片段（weasyprint 主链用）。"""
+    t = b["t"]
+    if t == "hr":
+        return "<hr>"
+    if t == "pre":
+        return f'<pre>{htmllib.escape(b["text"], quote=False)}</pre>'
+    if t in ("h2", "h3"):
+        return f'<{t}>{inline(b["text"])}</{t}>'
+    if t in ("note", "warn"):
+        return f'<div class="{t}">{inline(b["text"])}</div>'
+    if t in ("ul", "ol"):
+        return (f'<{t}>' + "".join(f"<li>{inline(x)}</li>" for x in b["items"])
+                + f'</{t}>')
+    if t == "p":
+        return f'<p>{inline(b["text"])}</p>'
+    if t == "table":
+        out = ["<table><thead><tr>"]
+        out += [f"<th>{inline(h)}</th>" for h in b["header"]]
+        out.append("</tr></thead><tbody>")
+        for cells, cls in b["rows"]:
+            attr = f' class="{cls}"' if cls else ""
+            out.append(f"<tr{attr}>" + "".join(f"<td>{inline(c)}</td>" for c in cells) + "</tr>")
+        out.append("</tbody></table>")
+        return "".join(out)
+    raise ValueError(f"未知块类型: {t}")
+
+
+def to_html(md: str, given_title: str | None = None) -> tuple[str, str | None]:
+    """返回 (正文HTML, 文档标题或None)。"""
+    blocks, doc_title = md_blocks(md, given_title)
+    return "\n".join(block_html(b) for b in blocks), doc_title
 
 
 
@@ -608,8 +643,54 @@ def count_pages(html_text: str) -> int:
     return len(HTML(string=html_text).render().pages)
 
 
+def weasy_available() -> tuple[bool, str]:
+    """主链（weasyprint）能不能用。缺 GTK/pango 运行库时 import 就失败。"""
+    try:
+        import weasyprint  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+    return True, ""
+
+
+def pick_tier(trail: list[dict], target_pages: int) -> tuple[float, int]:
+    """从字号试算结果里选一档，返回 (字号, 页数)。两条链共用这一条规则。
+
+    排序键的先后顺序就是「好读 > 少纸」的优先级：
+      1. 先要可读（字号不低于下限），别为省一页把字缩到看不清；
+      2. 再看折行浪费：双栏下「一条占一行」比字大 0.7pt 更值钱；
+      3. 然后字号越大越好；
+      4. 页数只当平局裁判。
+    --target-pages 已经是「少纸」的决定了，字号只需要把预算用满。
+    """
+    scored = [t for t in trail if t["pages"] <= target_pages]
+    if scored:
+        scored.sort(key=lambda t: (0 if t["font_pt"] >= READABLE_FLOOR else 1,
+                                   t["wrap_extra"], -t["font_pt"], t["pages"]))
+        return scored[0]["font_pt"], scored[0]["pages"]
+    # 一个档都塞不进目标：没得选，只能取页数最少的那个（溢出）
+    b = min(trail, key=lambda t: (t["pages"], t["wrap_extra"], -t["font_pt"]))
+    return b["font_pt"], b["pages"]
+
+
+def choose_columns(one: dict, two: dict, target_pages: int) -> int:
+    """单栏 vs 双栏择优，返回 1 或 2。one/two 形如 {"pages", "font_pt"}。
+
+    判据顺序：溢出先解决 → 明显更好读 → 可读区间内省整页 → 其余留单栏。
+    """
+    if one["pages"] > target_pages and two["pages"] <= target_pages:
+        return 2
+    if two["font_pt"] >= one["font_pt"] + 1.5:
+        return 2
+    if (two["font_pt"] >= READABLE_FLOOR
+            and two["pages"] < one["pages"]
+            and two["font_pt"] >= one["font_pt"] - COLUMN_SWAP_FONT_DROP):
+        return 2
+    return 1
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Markdown -> A4 HTML（自动字号）")
+    ap = argparse.ArgumentParser(
+        description="Markdown -> A4（HTML + 可选 PDF；自动选引擎/字号/栏数）")
     ap.add_argument("md", help="摘要 Markdown")
     ap.add_argument("-o", "--out", required=True, help="输出 HTML")
     ap.add_argument("--target-pages", type=int, required=True)
@@ -628,26 +709,133 @@ def main() -> int:
                     help="语义分栏：按实测高度把小节整块装进各栏（小节绝不跨栏，且尽量省页）")
     ap.add_argument("--auto-columns", action="store_true",
                     help="（已是默认行为，保留以兼容旧调用）单栏/双栏各算一遍择优")
+    ap.add_argument("--engine", choices=("auto", "weasy", "lite"), default=None,
+                    help="出片引擎。auto（默认）= 有 weasyprint 就用主链，否则自动切 "
+                         "reportlab 降级链；weasy / lite 可强制指定")
+    ap.add_argument("--pdf", default=None,
+                    help="同时输出 PDF（不传时：降级链默认写到同名 .pdf）")
     args = ap.parse_args()
     if args.target_pages < 1:
         ap.error("--target-pages 必须 ≥ 1")
 
     a4env.prepare()
     warn = []
-    # 缺中文字体时 weasyprint 静默渲染成豆腐块，verify 也查不出来（转曲后只剩路径）。
+    # 有人会自然地把 -o 写成 .pdf（“我要 PDF”）。别把 HTML 偷偷写成 .pdf 文件：
+    # 把 -o 当 PDF 目标，HTML 中间态自动改成同名 .html。
+    if args.pdf is None and Path(args.out).suffix.lower() == ".pdf":
+        args.pdf = args.out
+        args.out = str(Path(args.out).with_suffix(".html"))
+        warn.append(f"-o 写的是 .pdf，已按「输出 PDF」处理；HTML 中间态落在 {args.out}")
+    # 引擎选择是**本 skill 自己的事**，不能推给调用方：宿主机器常常根本没有
+    # pango/cairo（干净的容器、受限沙箱），weasyprint 连 import 都起不来。
+    # 这里自动降级，并把原因写进 warnings，不让 agent 去自建渲染脚本。
+    engine = args.engine or os.environ.get("A4_ENGINE", "") or "auto"
+    if engine == "auto":
+        ok, why = weasy_available()
+        engine = "weasy" if ok else "lite"
+        if not ok:
+            warn.append(
+                f"weasyprint 不可用（{why}），已自动切 reportlab 降级链出片；"
+                "版式略逊于主链，但内容与字号规则一致"
+            )
+    # 缺中文字体时渲染会静默变成豆腐块，verify 也查不出来（转曲后只剩路径）。
     # 在渲染阶段就挑明，否则会交出一份满纸方块却"全部检查通过"的 PDF。
-    if a4env.missing_cjk_font():
+    if engine == "weasy" and a4env.missing_cjk_font():
         warn.append(
             "系统缺少中文字体（fc-list :lang=zh 为空），PDF 里的中文会显示成豆腐块；"
             "Linux 请装 fonts-noto-cjk"
         )
     md = Path(args.md).read_text(encoding="utf-8")
-    body, doc_title = to_html(md, given_title=args.title)
+    blocks, doc_title = md_blocks(md, given_title=args.title)
+    body = "\n".join(block_html(b) for b in blocks)
     title = args.title or doc_title or "摘要"
     # 标题没被正文提供也没被指定时提示，避免交出「摘要 / 摘要」这种空壳标题
     if not (args.title or doc_title):
         warn.append("outline 里没有 `#` 且未传 --title，标题回落为「摘要」")
 
+    if engine == "lite":
+        return _run_lite(args, blocks, body, title, warn)
+    return _run_weasy(args, blocks, body, title, warn)
+
+
+def _run_lite(args, blocks: list[dict], body: str, title: str, warn: list[str]) -> int:
+    """降级链：reportlab 直接出 PDF（HTML 仍然落盘，供人工看结构）。"""
+    import pdf_lite
+
+    if not pdf_lite.available():
+        print(json.dumps({
+            "ok": False,
+            "error": "两条渲染链都不可用：weasyprint 起不来，reportlab 也没装",
+            "hint": "装 reportlab 就能继续（纯 Python，不需要系统库）：用 `a4 env` "
+                    "最后一行打印的解释器执行 python -m pip install reportlab",
+        }, ensure_ascii=False))
+        return 3
+
+    warn += pdf_lite.font()["warnings"]
+    auto = args.auto_columns or args.columns is None
+    blocked = columns_disallowed(body) if auto else None
+
+    def plan_for(cols: int) -> dict:
+        return pdf_lite.plan(blocks, title, args.subtitle, args.footer,
+                             args.target_pages, cols)
+
+    if auto:
+        if blocked:
+            # 已经在单栏了，别再报一堆「建议改单栏」的分栏警告——那是自己吓自己
+            plan = plan_for(1)
+            warn.append(f"自动分栏：{blocked}，按单栏排版")
+        else:
+            one, two = plan_for(1), plan_for(2)
+            pick = choose_columns(
+                {"pages": one["pages"], "font_pt": one["font_pt"]},
+                {"pages": two["pages"], "font_pt": two["font_pt"]},
+                args.target_pages,
+            )
+            plan = two if pick == 2 else one
+            if plan["columns"] > 1:
+                warn += column_warnings(body, plan["columns"], auto=True)
+    else:
+        plan = plan_for(args.columns)
+        if args.columns > 1:
+            warn += column_warnings(body, args.columns)
+
+    columns, tier = plan["columns"], pdf_lite.tier_of(plan["font_pt"])
+    warn += pdf_lite.overflow_lines(blocks, body_width_pt(columns), tier[0])
+    if tier[0] >= 10.0 and columns > 1:
+        warn.append(
+            f"分栏下正文用了 {tier[0]:.1f}pt，每行只放得下 "
+            f"{chars_per_line(body_width_pt(columns) - 12, tier[0]):.0f} 字，条目会折行"
+        )
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(build_page(body, title, args.subtitle, args.footer, tier,
+                              columns=columns), encoding="utf-8")
+
+    pdf = Path(args.pdf) if args.pdf else out.with_suffix(".pdf")
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pages = pdf_lite.build(blocks, str(pdf), title, args.subtitle, args.footer,
+                           tier, columns=columns)
+
+    print(json.dumps({
+        "ok": True,
+        "engine": "lite",
+        "html": str(out),
+        "pdf": str(pdf),
+        "outlined": False,
+        "title": title,
+        "columns": columns,
+        "font_pt": tier[0],
+        "pages": pages,
+        "target": args.target_pages,
+        "overflow": pages > args.target_pages,
+        "warnings": warn,
+        "trail": plan["trail"],
+    }, ensure_ascii=False))
+    return 0
+
+
+def _run_weasy(args, blocks: list[dict], body: str, title: str, warn: list[str]) -> int:
     def solve(cols: int, pack: bool = False) -> dict:
         """给定栏数，跑完选档与语义分栏，返回完整方案。"""
         w = []
@@ -666,37 +854,15 @@ def main() -> int:
             return (sum(max(0, -(-n // int(cpl)) - 1) for n in st["item_lens"])
                     if cpl >= 1 else 0)
 
-        trail, scored = [], []
+        trail = []
         for tier in TIERS:
             n = count_pages(build_page(body, title, args.subtitle, args.footer, tier,
                                        columns=cols, span_headings=span))
-            waste = wrapped_extra(tier[0])
-            trail.append({"font_pt": tier[0], "pages": n, "wrap_extra": waste,
+            trail.append({"font_pt": tier[0], "pages": n,
+                          "wrap_extra": wrapped_extra(tier[0]),
                           "chars_per_line": round(chars_per_line(usable, tier[0]), 1)})
-            if n <= args.target_pages:
-                scored.append((n, waste, -tier[0], tier))
-
-        if scored:
-            # 排序键的先后顺序就是「好读 > 少纸」的优先级：
-            #
-            #   1. 先要可读（字号不低于下限），别为省一页把字缩到看不清；
-            #   2. 再看折行浪费：双栏下「一条占一行」比字大 0.7pt 更值钱，
-            #      所以 waste 排在字号之前，单栏下它恒为 0，不影响；
-            #   3. 然后字号越大越好；
-            #   4. 页数只当平局裁判。
-            #
-            # 曾经把 pages 放在第一位，结果是「目标 4 页却给 3 页」：
-            # --target-pages 已经是「少纸」的决定了，字号只需要把预算用满；
-            # 再多挤一页会把字缩到 8.4pt，那是拿可读性换一页纸，本末倒置。
-            # 真想省纸就显式降 --target-pages，让它降一档字号。
-            floor = READABLE_FLOOR
-            scored.sort(key=lambda x: (0 if x[3][0] >= floor else 1, x[1], -x[3][0], x[0]))
-            n_best, _, _, tier = scored[0]
-        else:
-            # 一个档都塞不进目标：这时候没得选，只能取页数最少的那个（溢出）。
-            b = min(trail, key=lambda t: (t["pages"], t["wrap_extra"], -t["font_pt"]))
-            tier = next(t for t in TIERS if t[0] == b["font_pt"])
-            n_best = b["pages"]
+        font_pt, n_best = pick_tier(trail, args.target_pages)
+        tier = next(t for t in TIERS if t[0] == font_pt)
 
         if cols > 1 and tier[0] >= 10.0:
             w.append(
@@ -747,18 +913,9 @@ def main() -> int:
             # 比出来的不是双栏的真实形态。实测 43 页标注规范：双栏 2 页 /
             # 双栏+pack 1 页，单栏 2 页——不带 pack 就永远选不到双栏。
             one, two = solve(1), solve(2, pack=True)
-            one_bad = one["pages"] > args.target_pages
-            two_bad = two["pages"] > args.target_pages
-            if one_bad and not two_bad:
-                plan = two
-            elif two["tier"][0] >= one["tier"][0] + 1.5:
-                plan = two          # 双栏明显更清楚，值得换阅读形式
-            elif (two["tier"][0] >= READABLE_FLOOR
-                  and two["pages"] < one["pages"]
-                  and two["tier"][0] >= one["tier"][0] - COLUMN_SWAP_FONT_DROP):
-                plan = two          # 在可读区间内省下整页纸
-            else:
-                plan = one
+            one_c = {"pages": one["pages"], "font_pt": one["tier"][0]}
+            two_c = {"pages": two["pages"], "font_pt": two["tier"][0]}
+            plan = two if choose_columns(one_c, two_c, args.target_pages) == 2 else one
             if plan["columns"] > 1:
                 warn += column_warnings(body, plan["columns"], auto=True)
     else:
@@ -780,9 +937,21 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html_text, encoding="utf-8")
 
+    pdf_out, outlined = None, False
+    if args.pdf:
+        import topdf
+
+        pdf_out = str(args.pdf)
+        res = topdf.html_to_pdf(out, Path(pdf_out))
+        outlined = res["outlined"]
+        warn += res["warnings"]
+
     print(json.dumps({
         "ok": True,
+        "engine": "weasy",
         "html": str(out),
+        "pdf": pdf_out,
+        "outlined": outlined,
         "title": title,
         "columns": columns,
         "span_headings": span,

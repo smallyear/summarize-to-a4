@@ -54,7 +54,7 @@
 - 提示块：灰底 `#fafbfd` / 橙底 `#fff7f2`，左边 2px 色条，字号随正文缩放（× 0.90）
 - 枚举标签：`C` 琥珀 `#fff3d1`、`NA` 蓝 `#e6f0fb`、`ND` 橙 `#fdeade`
 - 字体栈：`PingFang SC → Hiragino Sans GB → Microsoft YaHei → Noto Sans CJK SC → sans-serif`
-  （最终会转曲，字体只要能渲染出来即可）
+  （主链最终会转曲；降级链只能内嵌 TrueType，CFF/OTF 会被跳过）
 
 
 ## 分栏排版
@@ -152,10 +152,23 @@
 ## 输出链路
 
 ```
-Markdown ──render.py──> HTML ──weasyprint──> raw PDF ──gs -dNoOutputFonts──> 交付 PDF
+                        ┌─ weasyprint（主链）─────> raw PDF ──gs -dNoOutputFonts──┐
+Markdown ──render.py────┤                                                          ├─> 交付 PDF
+                        └─ reportlab（降级链，无系统库）──> 内嵌字体 PDF ──────────┘
 ```
 
-`render.py` 用 `HTML(...).render().pages` 数页，不落盘，所以试几档也只有几秒。
+两条链**共用** `render.md_blocks` 解析、`render.TIERS` 字号档、`render.pick_tier`
+选档、`render.choose_columns` 栏数判据，所以同一份 outline 在两条链上的结构一致，
+差异只在排版的精细度。
+
+- 主链用 `HTML(...).render().pages` 数页；降级链用 `doc.page`（内存试排）。
+  两条链都是试排不落盘，试十几档也只有零点几秒。
+- 引擎选择是自动的：`import weasyprint` 失败就切 `pdf_lite`，原因写进 warnings。
+  `--engine weasy|lite` 可强制，`A4_ENGINE` 环境变量等效。
+- 降级链的版式约束：单栏 / 双栏（reportlab 多 Frame）、小节整体不跨栏（`KeepTogether`，
+  只对「装得进一栏」的小节生效）、表格跨页重复表头（`LongTable.repeatRows`）。
+  它没有 CSS，所以 `--span-headings`、`--pack-sections` 在降级链上是**恒定行为**，
+  传了也不会报错。
 
 ## 选档与页数的关系
 
@@ -176,4 +189,4 @@ Markdown ──render.py──> HTML ──weasyprint──> raw PDF ──gs -d
 | 首列标签逐字换行（「迁」「移」各占一行） | 首列只放 2–4 个字的短标签，weasyprint 自动布局把它压到极限宽度 | 改成单列表格：`\| **标签** · 正文 \|`；要让短列稳住，就别让整列的最长单元格短于 7 个字 |
 | 某个短列忽宽忽窄、数字列被挤成两行 | 同上，列宽随内容联动 | 若该列内容确实短，说明它不该独立成列，改成行内 `**加粗前缀**：正文` |
 | 小节整体挤到下一页、上一页留白 | 标题 + 后续块被 `break-after:avoid` 绑定 | 合法现象；若留白过大，说明该节内容本就不属于这一页，考虑调换节序 |
-| 打印出来是乱码 | 没转曲 | 必须走 `topdf.py`，检查 `gs --version` |
+| 打印出来是乱码 | 没转曲，或用了未内嵌的字体 | 优先走 `a4 render --pdf`（有 gs 就自动转曲）；降级链务必让 `pdf_lite.font()` 拿到 TrueType 中文字体（`A4_CJK_FONT` 可指定） |
